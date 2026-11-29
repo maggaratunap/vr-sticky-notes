@@ -20,8 +20,8 @@ const ADMIN_KEY = env.ADMIN_KEY || '';
 const MAX_NOTES_PER_ROOM = Number(env.MAX_NOTES_PER_ROOM) || 500;
 const MAX_USERS_PER_ROOM = Number(env.MAX_USERS_PER_ROOM) || 16;
 const MAX_ITEMS_PER_ROOM = Number(env.MAX_ITEMS_PER_ROOM) || 60;
-const BOOTH_COUNT = 15; // each booth holds 1 model and 2 PDFs
-const SLOTS = { model: ['model'], pdf: ['pdf1', 'pdf2'] };
+const BOOTH_COUNT = 15; // each booth holds 1 model and 3 PDFs (the first on the back wall, then two stands)
+const SLOTS = { model: ['model'], pdf: ['wall', 'pdf1', 'pdf2'] };
 const MAX_ROOMS = Number(env.MAX_ROOMS) || 200;
 const MB = 1024 * 1024;
 const MAX_MODEL_BYTES = (Number(env.MAX_MODEL_MB) || 80) * MB;
@@ -337,7 +337,7 @@ async function handleUpload(req, res, slug, url) {
     if (target.kind !== kind) return json(res, 415, { error: target.kind === 'pdf' ? 'Replace a PDF with another PDF.' : 'Replace a model with another model (.glb, .gltf or .obj).' });
   } else {
     if (room.items.size >= MAX_ITEMS_PER_ROOM) return json(res, 409, { error: 'This room has reached its object limit.' });
-    // Every upload goes into a booth slot: 1 model and 2 PDFs per booth.
+    // Every upload goes into a booth slot: 1 model and 3 PDFs per booth.
     const b = Math.floor(Number(url.searchParams.get('booth')));
     const wanted = url.searchParams.get('slot');
     const order = b >= 1 && b <= BOOTH_COUNT ? [b] : Array.from({ length: BOOTH_COUNT }, (_, i) => i + 1);
@@ -347,7 +347,7 @@ async function handleUpload(req, res, slug, url) {
       if (free) { booth = bb; slot = free; break; }
     }
     if (!booth) {
-      const what = kind === 'pdf' ? 'two PDFs' : 'a model';
+      const what = kind === 'pdf' ? 'three PDFs' : 'a model';
       return json(res, 409, { error: order.length === 1 ? `Booth ${order[0]} already has ${what}. Replace or remove one first, or pick another booth.` : `Every booth already has ${what}. Replace or remove one first.` });
     }
   }

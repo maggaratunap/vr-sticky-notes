@@ -882,7 +882,7 @@
   // overhead garage door on the front wall.
   // 15 booths: 5 along the left wall (1-5, front to back), 5 along the back wall (6-10, left to
   // right) and 5 along the right wall (11-15, back to front). Every booth holds one model on a
-  // plinth and two PDFs on stands. The middle of the hall is left open.
+  // plinth, a PDF on its back wall and two more on stands. The middle of the hall is left open.
   const HALL = { half: 24, wallH: 12 };
   const C3D = { concrete: '#d4d8db', inlay: '#c7ccd0', plaster: '#f2f3f1', panel: '#f8f9f8', steel: '#8a929c', graphite: '#262b33', felt: '#dde1e4', blueprint: '#2f6fc4' };
   // Booths fill the bays between the wall columns (8 m apart); the corners limit the depth.
@@ -892,29 +892,40 @@
   [-16, -8, 0, 8, 16].forEach((x) => BOOTHS.push({ n: BOOTHS.length + 1, x, z: -HALL.half + 0.12, ry: 0 }));
   [-16, -8, 0, 8, 16].forEach((z) => BOOTHS.push({ n: BOOTHS.length + 1, x: HALL.half - 0.12, z, ry: -90 }));
   const SLOT = {
-    pdf1: { x: -2.25, z: 0.8, ry: 12, label: 'PDF 1' },
-    pdf2: { x: 2.25, z: 0.8, ry: -12, label: 'PDF 2' },
+    wall: { x: 0, z: 0.14, ry: 0, label: 'Back wall' }, // the first PDF hangs on the back wall, larger
+    // side stands sit forward of the back wall and turn toward the entrance, clear of the wall PDF
+    pdf1: { x: -2.45, z: 1.55, ry: 30, label: 'PDF 1' },
+    pdf2: { x: 2.45, z: 1.55, ry: -30, label: 'PDF 2' },
     model: { x: 0, z: PLINTH.z, y: PLINTH.h, ry: 0, label: 'Model' }
   };
 
-  // World position and rotation of a slot inside a booth.
-  function slotPlacement(boothN, slot) {
+  // Size and height of a PDF on the booth's back wall: as large as fits between the booth floor
+  // and the sign (up to 1.5x), its lower edge 0.9 m above the floor so it can be read over a model.
+  const WALL_PDF = { bottom: 0.9, maxW: 2.6, maxH: 2.25, maxS: 1.5 };
+  function wallPdfFit(aspect) {
+    const sc = +Math.min(WALL_PDF.maxS, WALL_PDF.maxW / PDF_W, WALL_PDF.maxH / (PDF_W * (aspect || 1.294))).toFixed(3);
+    return { s: sc, y: +(WALL_PDF.bottom - PDF_BASE * sc).toFixed(3) };
+  }
+  // World position and rotation of a slot inside a booth (aspect: page height / width, for the wall).
+  function slotPlacement(boothN, slot, aspect) {
     const b = BOOTHS[boothN - 1]; const sl = SLOT[slot];
     if (!b || !sl) return null;
     const a = THREE.MathUtils.degToRad(b.ry);
     const x = b.x + sl.x * Math.cos(a) + sl.z * Math.sin(a);
     const z = b.z - sl.x * Math.sin(a) + sl.z * Math.cos(a);
-    return { p: [+x.toFixed(3), sl.y || 0, +z.toFixed(3)], ry: ((b.ry + sl.ry) % 360 + 360) % 360, s: slot === 'model' ? undefined : 1 };
+    const wf = slot === 'wall' ? wallPdfFit(aspect) : null;
+    return { p: [+x.toFixed(3), wf ? wf.y : sl.y || 0, +z.toFixed(3)], ry: ((b.ry + sl.ry) % 360 + 360) % 360, s: slot === 'model' ? undefined : wf ? wf.s : 1 };
   }
-  // What is in a booth right now: { model, pdf1, pdf2 } (records or undefined)
+  // What is in a booth right now: { model, wall, pdf1, pdf2 } (records or undefined)
   function boothContents(n) {
     const out = {};
     for (const rec of items.values()) if (rec.data.booth === n && rec.data.slot) out[rec.data.slot] = rec;
     return out;
   }
+  const PDF_SLOTS = ['wall', 'pdf1', 'pdf2']; // back wall first, then the stands on either side
   function freeSlot(n, kind) {
     const c = boothContents(n);
-    return (kind === 'pdf' ? ['pdf1', 'pdf2'] : ['model']).find((sl) => !c[sl]) || null;
+    return (kind === 'pdf' ? PDF_SLOTS : ['model']).find((sl) => !c[sl]) || null;
   }
   function nearestBooth(filterFn) {
     const cam = scene.camera ? scene.camera.getWorldPosition(new THREE.Vector3()) : new THREE.Vector3();
@@ -943,10 +954,11 @@
   function resetToSlot(id) {
     const rec = items.get(id);
     if (!rec || !rec.data.booth) return;
-    const sp = slotPlacement(rec.data.booth, rec.data.slot);
+    const sp = slotPlacement(rec.data.booth, rec.data.slot, pdfAspect(rec));
     if (!sp) return;
     const patch = { p: sp.p, ry: sp.ry };
     if (rec.data.kind === 'model') { const fit = fitPatchFor(rec); if (fit) patch.s = fit; }
+    else if (sp.s) patch.s = sp.s;
     itemPatch(id, patch);
   }
 
@@ -956,11 +968,11 @@
     for (const b of BOOTHS) {
       if (!b.label) continue;
       const c = boothContents(b.n);
-      const main = c.model || c.pdf1 || c.pdf2;
+      const main = c.model || c.wall || c.pdf1 || c.pdf2;
       const text = main ? `${b.n}  ${font3d(itemTitle(main.data)).toUpperCase().slice(0, 26)}` : `BOOTH ${b.n}`;
       if (b.labelText !== text) { b.label.setAttribute('text', { value: text }); b.labelText = text; }
       if (b.plaque) {
-        const needModel = !c.model, needPdf = !c.pdf1 || !c.pdf2;
+        const needModel = !c.model, needPdf = !c.wall || !c.pdf1 || !c.pdf2;
         const label = needModel && needPdf ? '+ Add model or PDF' : needModel ? '+ Add model' : needPdf ? '+ Add PDF' : '';
         const show = !!label;
         if (b.plaqueText !== label) {
@@ -1352,6 +1364,7 @@
     for (const n of notes.values()) if (n.data.on === d.id) n.el.object3D.scale.setScalar(1 / (d.s || 1));
     if (rec.cut) updateCutWorld(rec);
     if (rec.cull) { rec.cull.stale = true; drawDirty = true; }
+    if (d.kind === 'pdf') syncPdfStand(rec);
     if (window.VSNLook) VSNLook.refreshShadows();
   }
 
@@ -1634,21 +1647,23 @@
     const back = el('a-box', { class: 'pdf-back', width: PDF_W + 0.06, height: h + 0.06, depth: 0.03, position: `0 ${PDF_BASE + h / 2} -0.02` }, rec.inner);
     back.setAttribute('material', { color: '#262b33', roughness: 0.45, metalness: 0.1 });
     castShadow(back);
-    const stand = el('a-box', { class: 'pdf-stand', width: 0.05, height: PDF_BASE, depth: 0.05, position: `0 ${PDF_BASE / 2} -0.05` }, rec.inner);
+    const stand = rec.stand = el('a-box', { class: 'pdf-stand', width: 0.05, height: PDF_BASE, depth: 0.05, position: `0 ${PDF_BASE / 2} -0.05` }, rec.inner);
     stand.setAttribute('material', { color: '#9aa2ab', roughness: 0.3, metalness: 0.85 });
     castShadow(stand);
-    const foot = el('a-cylinder', { radius: 0.28, height: 0.02, position: '0 0.01 -0.05', 'segments-radial': 40 }, rec.inner);
+    const foot = rec.foot = el('a-cylinder', { radius: 0.28, height: 0.02, position: '0 0.01 -0.05', 'segments-radial': 40 }, rec.inner);
     foot.setAttribute('material', { color: '#262b33', roughness: 0.4, metalness: 0.2 });
     castShadow(foot);
     const title = el('a-entity', { class: 'pdf-title', position: `0 ${PDF_BASE + h + 0.08} 0` }, rec.inner);
     title.setAttribute('text', { value: font3d(itemTitle(it)), align: 'center', color: '#1b1f27', width: 1.6, wrapCount: 36 });
-    // page controls (work with mouse, touch, laser and gaze)
-    const ctl = el('a-entity', { class: 'pdf-controls', position: `0 ${PDF_BASE - 0.09} 0.02` }, rec.inner);
-    rec.ctl = ctl;
-    vrButton(ctl, '< Prev', -0.5, 0, 0.36, 0.11, () => turnPage(it.id, -1), { charSize: 0.045 });
-    rec.pageLabel = el('a-entity', { position: '0 0 0.004' }, ctl);
+    // Page arrows sit at the sides of the page, half way up, so the object menu (which opens at the
+    // bottom of a screen) never covers them. The page number sits under the page.
+    // They work with mouse, touch, laser and gaze.
+    const ax = PDF_W / 2 + 0.13;
+    rec.prevBtn = vrButton(rec.inner, '<', -ax, PDF_BASE + h / 2, 0.16, 0.34, () => turnPage(it.id, -1), { charSize: 0.1 });
+    rec.nextBtn = vrButton(rec.inner, '>', ax, PDF_BASE + h / 2, 0.16, 0.34, () => turnPage(it.id, 1), { charSize: 0.1 });
+    rec.pageLabel = el('a-entity', { class: 'pdf-page-label', position: `0 ${PDF_BASE - 0.07} 0.02` }, rec.inner);
     rec.pageLabel.setAttribute('text', { value: 'Loading...', align: 'center', color: '#1b1f27', width: 0.9, wrapCount: 14 });
-    vrButton(ctl, 'Next >', 0.5, 0, 0.36, 0.11, () => turnPage(it.id, 1), { charSize: 0.045 });
+    syncPdfStand(rec);
     loadPdf(rec);
   }
 
@@ -1775,8 +1790,23 @@
     back.setAttribute('height', h + 0.06);
     back.setAttribute('position', `0 ${y} -0.02`);
     rec.inner.querySelector('.pdf-title').setAttribute('position', `0 ${PDF_BASE + h + 0.08} 0`);
+    const ax = PDF_W / 2 + 0.13;
+    if (rec.prevBtn) { rec.prevBtn.setAttribute('position', `${-ax} ${y} 0.004`); rec.nextBtn.setAttribute('position', `${ax} ${y} 0.004`); }
     rec.size = new THREE.Vector3(PDF_W, PDF_BASE + h, 0.1);
     if (window.VSNLook) VSNLook.refreshShadows();
+  }
+
+  // A PDF hung on a wall (lifted off the floor) has no stand.
+  function syncPdfStand(rec) {
+    if (!rec.stand) return;
+    const onFloor = (rec.data.p && rec.data.p[1] || 0) < 0.05;
+    rec.stand.setAttribute('visible', onFloor);
+    rec.foot.setAttribute('visible', onFloor);
+  }
+  // Height / width of the page a PDF is showing (portrait until it has loaded).
+  function pdfAspect(rec) {
+    const tex = rec && rec.textures && rec.textures.get(rec.data.page || 1);
+    return tex && tex.userData.aspect || 1.294;
   }
 
   let pdfjsPromise = null;
@@ -1803,8 +1833,13 @@
         const where = exhibitOf(rec.data);
         const tex = rec.textures.get(rec.data.page || 1);
         if (where && where.booth && tex) {
-          const s = +Math.min(1.15, 2.85 / (PDF_BASE + PDF_W * tex.userData.aspect)).toFixed(3);
-          if (Math.abs(s - (rec.data.s || 1)) > 0.01) itemPatch(rec.data.id, { s });
+          if (rec.data.slot === 'wall') {
+            const sp = slotPlacement(rec.data.booth, 'wall', tex.userData.aspect);
+            if (sp && (Math.abs(sp.s - (rec.data.s || 1)) > 0.005 || Math.abs(sp.p[1] - rec.data.p[1]) > 0.005)) itemPatch(rec.data.id, { p: sp.p, s: sp.s });
+          } else {
+            const s = +Math.min(1, 2.85 / (PDF_BASE + PDF_W * tex.userData.aspect)).toFixed(3);
+            if (Math.abs(s - (rec.data.s || 1)) > 0.01) itemPatch(rec.data.id, { s });
+          }
         }
         toast(`"${itemTitle(rec.data)}" is ready (${rec.pages} page${rec.pages > 1 ? 's' : ''}).`);
       }
@@ -1820,6 +1855,7 @@
     const pg = clamp(rec.data.page || 1, 1, rec.pages);
     const token = ++rec.renderToken;
     rec.pageLabel.setAttribute('text', { value: `${pg} / ${rec.pages}` });
+    if (menuItemId === rec.data.id) syncMenuPages(rec);
     let tex = rec.textures.get(pg);
     let aspect;
     if (!tex) {
@@ -1917,13 +1953,13 @@
   // ---------------- uploads ----------------
   let uploadFile = null;
   let uploadXhr = null;
-  // Upload into a booth slot (1 model + 2 PDFs per booth), or replace an existing object.
+  // Upload into a booth slot (1 model + 3 PDFs per booth), or replace an existing object.
   let uploadMode = null; // { booth } or { replace: id }
   let boothPicked = false; // true once the viewer chose a booth (or came from a booth's sign)
   function boothSummary(n) {
     const c = boothContents(n);
-    const pdfs = (c.pdf1 ? 1 : 0) + (c.pdf2 ? 1 : 0);
-    return `Booth ${n}: ${c.model ? 'model added' : 'no model'}, ${pdfs} of 2 PDFs`;
+    const pdfs = PDF_SLOTS.filter((sl) => c[sl]).length;
+    return `Booth ${n}: ${c.model ? 'model added' : 'no model'}, ${pdfs} of 3 PDFs`;
   }
   function fillBoothSelect(selected) {
     const sel = $('#uploadBooth');
@@ -1932,7 +1968,7 @@
       const o = el('option', { value: String(b.n) }, sel);
       o.textContent = boothSummary(b.n);
       const c = boothContents(b.n);
-      if (c.model && c.pdf1 && c.pdf2) o.textContent += ' (full)';
+      if (c.model && c.wall && c.pdf1 && c.pdf2) o.textContent += ' (full)';
     }
     sel.value = String(selected);
   }
@@ -1941,15 +1977,15 @@
     const msg = $('#uploadMsg');
     if (uploadMode && uploadMode.replace) return;
     const n = Number($('#uploadBooth').value);
-    if (!uploadFile) { msg.textContent = `Each booth holds 1 model and 2 PDFs. Max ${config.maxModelMB} MB for models, ${config.maxPdfMB} MB for PDFs.`; return; }
+    if (!uploadFile) { msg.textContent = `Each booth holds 1 model and 3 PDFs (the first PDF goes on the back wall). Max ${config.maxModelMB} MB for models, ${config.maxPdfMB} MB for PDFs.`; return; }
     const kind = uploadKind(uploadFile);
     const slot = freeSlot(n, kind);
     if (!slot) {
-      msg.textContent = kind === 'pdf' ? `Booth ${n} already has two PDFs. Pick another booth, or replace one of them from its menu.` : `Booth ${n} already has a model. Pick another booth, or replace it from its menu.`;
+      msg.textContent = kind === 'pdf' ? `Booth ${n} already has three PDFs. Pick another booth, or replace one of them from its menu.` : `Booth ${n} already has a model. Pick another booth, or replace it from its menu.`;
       $('#uploadGo').disabled = true;
       return;
     }
-    msg.textContent = `Goes into booth ${n} as ${SLOT[slot].label}.` + (uploadFile.size > 30 * 1048576 && kind === 'model' ? ' Large model: it may load slowly on phones and headsets.' : '');
+    msg.textContent = (slot === 'wall' ? `Goes on the back wall of booth ${n}, larger.` : slot === 'model' ? `Goes into booth ${n} as its model.` : `Goes into booth ${n} on the ${slot === 'pdf1' ? 'left' : 'right'} stand.`) + (uploadFile.size > 30 * 1048576 && kind === 'model' ? ' Large model: it may load slowly on phones and headsets.' : '');
     $('#uploadGo').disabled = false;
   }
   function openUpload(opts) {
@@ -2231,12 +2267,23 @@
     $('#menuReplaceLbl').textContent = d.kind === 'pdf' ? 'Replace with a new PDF' : 'Replace with a new model';
     $('#menuRemoveLbl').textContent = d.kind === 'pdf' ? 'Remove PDF' : 'Remove model';
     $('#menuSection').hidden = d.kind !== 'model';
+    $('#menuPages').hidden = d.kind !== 'pdf';
+    if (d.kind === 'pdf') syncMenuPages(rec);
     $('#menuSectionSub').textContent = d.cut ? `On: ${cutLabel(d.cut)}` : 'Slice it horizontally or vertically';
     $('#menuReplace').disabled = !manage;
     $('#menuRemove').disabled = !manage;
     $('#menuHint').textContent = manage ? '' : NOT_YOURS;
     openSheet('#itemMenu');
   }
+  // Page turning inside the object menu, so it is always at hand while the menu is open.
+  function syncMenuPages(rec) {
+    if (scene.is('vr-mode')) { if (vrPageText) vrPageText.setAttribute('text', { value: rec.pages ? `Page ${rec.data.page || 1} of ${rec.pages}` : 'Loading...' }); return; }
+    $('#menuPageLbl').textContent = rec.pages ? `${rec.data.page || 1} / ${rec.pages}` : '...';
+    $('#menuPrev').disabled = !rec.pages || (rec.data.page || 1) <= 1;
+    $('#menuNext').disabled = !rec.pages || (rec.data.page || 1) >= rec.pages;
+  }
+  $('#menuPrev').addEventListener('click', () => turnPage(menuItemId, -1));
+  $('#menuNext').addEventListener('click', () => turnPage(menuItemId, 1));
   function closeItemMenu(keepGhost) {
     if (!$('#itemMenu').hidden) { $('#itemMenu').hidden = true; syncSheetState(); }
     closeVrPanel();
@@ -2672,7 +2719,7 @@
   function showObjects() {
     openPanel('objects', 'Objects in this room', (body) => {
       if (!items.size) {
-        el('p', { class: 'empty' }, body).textContent = 'Nothing uploaded yet. Each of the 15 booths holds 1 model and 2 PDFs. Use "+ Add" at a booth or the button below.';
+        el('p', { class: 'empty' }, body).textContent = 'Nothing uploaded yet. Each of the 15 booths holds 1 model and 3 PDFs. Use "+ Add" at a booth or the button below.';
       }
       const ul = el('ul', { class: 'objs' }, body);
       const order = [...items.values()].sort((a, b) => (a.data.booth || 99) - (b.data.booth || 99) || String(a.data.slot).localeCompare(String(b.data.slot)));
@@ -2966,12 +3013,24 @@
       () => { if (!manage) return vrToast('Only the uploader, room creator or admin can remove it. Uploaded it from another device? Link this headset from there (people button, "Your other devices").', 6000); closeItemMenu(); send({ type: 'item-delete', id }); },
       manage ? { color: '#5b3439', hover: '#b4373f' } : { color: '#30353e', hover: '#30353e' }]);
     rows.push(['Close', () => closeItemMenu()]);
-    const W = 0.62, STEP = 0.09, HEAD = 0.2;
+    const pdf = d.kind === 'pdf';
+    const W = 0.62, STEP = 0.09, HEAD = 0.2 + (pdf ? STEP : 0);
     const H = HEAD + rows.length * STEP + 0.03;
-    const root = vrPanelBase(W, H, itemTitle(d), describeItem(d));
+    // off to the side and low, so it never covers the object or its page arrows
+    const root = vrPanelBase(W, H, itemTitle(d), describeItem(d), true);
+    vrPageText = null;
+    if (pdf) {
+      const y = H / 2 - 0.2 - STEP / 2 + 0.02;
+      vrButton(root, '< Prev', -W / 2 + 0.11, y, 0.18, 0.075, () => turnPage(id, -1), { charSize: 0.026 });
+      vrPageText = el('a-entity', { position: `0 ${y} 0.006` }, root);
+      vrPageText.setAttribute('text', { value: '', align: 'center', color: '#ffffff', width: 0.3, wrapCount: 16 });
+      vrButton(root, 'Next >', W / 2 - 0.11, y, 0.18, 0.075, () => turnPage(id, 1), { charSize: 0.026 });
+      syncMenuPages(rec);
+    }
     rows.forEach(([label, fn, opts], i) => vrButton(root, label, 0, H / 2 - HEAD - STEP / 2 - i * STEP + 0.02, W - 0.08, 0.075, fn, Object.assign({ charSize: 0.028 }, opts || {})));
     refreshPointersSoon();
   }
+  let vrPageText = null;
   // In a headset the form opens in a browser tab, which ends VR.
   function openVrBoothForm(n) {
     const l = boothLinks.get(n);
@@ -3031,6 +3090,7 @@
   function closeVrPanel() {
     if (vrPanel && vrPanel.parentNode) vrPanel.parentNode.removeChild(vrPanel);
     vrPanel = null;
+    vrPageText = null;
   }
 
   // ---------------- VR mode switching ----------------
