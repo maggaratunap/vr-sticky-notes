@@ -81,6 +81,8 @@
   const notes = new Map(); // id -> { data, el }
   const items = new Map(); // id -> { data, root, inner, content, size, ... }
   const boothLinks = new Map(); // booth number -> { url, label, author, mine }
+  let heatRec = { pos: false, gaze: false, self: false }; // research recording in this room (everyone knows)
+  let heatAdmin = null; // recording details for the admin
   let clockOffset = 0; // server clock minus this device's clock, in ms
   const serverNow = () => Date.now() + clockOffset;
   let ws = null;
@@ -295,6 +297,7 @@
         boothLinks.clear();
         (m.links || []).forEach((l) => boothLinks.set(l.booth, l));
         renderBoothLinks();
+        setHeatRec(m.heatRec, m.heat, true);
         m.peers.forEach((p) => { addPeer(p); if (me.id < p.id) callPeer(p.id); });
         updatePeopleCount();
         toast(m.peers.length ? `Joined "${roomInfo.name}" with ${m.peers.length} other${m.peers.length > 1 ? 's' : ''}` : `Joined "${roomInfo.name}". Use Invite to bring others.`);
@@ -341,6 +344,9 @@
         replaceItem(m.item);
         break;
       case 'item-delete': removeItem(m.id); break;
+      case 'heat-rec': setHeatRec(m.rec, m.admin); break;
+      case 'heat-data': drawHeat(m); break;
+      case 'heat-wiped': toast('Heatmaps wiped. Recording continues if it is on.'); if (heatView !== 'off') requestHeat(); break;
       case 'booth-links': {
         m.links.forEach((l) => { if (l.url) boothLinks.set(l.booth, l); else boothLinks.delete(l.booth); });
         renderBoothLinks();
@@ -2772,6 +2778,7 @@
       }
       drawControl(body);
       devicesControl(body);
+      if (me.isAdmin) heatControl(body);
       const actions = el('div', { class: 'actions' }, body);
       const av = el('button', { class: 'btn', type: 'button' }, actions);
       av.textContent = 'Customize avatar';
@@ -2814,6 +2821,272 @@
       off.onclick = () => { store.set('vsn.admin', ''); location.href = `/?room=${encodeURIComponent(ROOM)}`; };
     }
   }
+  // ---------------- research heatmaps ----------------
+  // The admin switches recording on per room: where people stand, and where they point their heads.
+  // Everyone sees a "Recording" notice while it is on. Only the admin sees the controls and the maps.
+  function setHeatRec(rec, admin, quiet) {
+    const was = heatRec.pos || heatRec.gaze;
+    heatRec = Object.assign({ pos: false, gaze: false, self: false }, rec || {});
+    if (admin) heatAdmin = admin;
+    const on = heatRec.pos || heatRec.gaze;
+    const chip = $('#recChip');
+    chip.hidden = !on;
+    chip.title = on ? `Research recording is on in this room: ${recWhat()}, anonymously.` : '';
+    if (on && !was && !quiet) toast(`Research recording on in this room: ${recWhat()} (anonymous).`, 5000);
+    if (!on && was && !quiet) toast('Research recording is off.');
+    syncGazeSampler();
+    refreshPanel('people');
+  }
+  const recWhat = () => [heatRec.pos ? 'where people stand' : '', heatRec.gaze ? 'where people look' : ''].filter(Boolean).join(' and ');
+  $('#recChip').addEventListener('click', () => toast(`This room is recording ${recWhat()} for research. It is anonymous: a random code is stored instead of your name.`, 6000));
+
+  // Head direction: twice a second, a ray from the centre of the view. It only counts when the head
+  // is fairly still (under 40 degrees a second) and the ray hits something within 8 m.
+  let gazeTimer = null, gazePrev = null;
+  const gazeRay = new THREE.Raycaster();
+  gazeRay.far = 8;
+  function syncGazeSampler() {
+    const want = joined && heatRec.gaze && (!me.isAdmin || heatRec.self);
+    if (want && !gazeTimer) { gazePrev = null; gazeTimer = setInterval(gazeSample, 500); }
+    if (!want && gazeTimer) { clearInterval(gazeTimer); gazeTimer = null; }
+  }
+  const shown = (o) => { for (let x = o; x; x = x.parent) if (x.visible === false) return false; return true; };
+  function gazeSample() {
+    const cam = scene.camera;
+    if (!cam || document.hidden) return;
+    const o = cam.getWorldPosition(new THREE.Vector3());
+    const d = cam.getWorldDirection(new THREE.Vector3());
+    const now = performance.now();
+    const prev = gazePrev;
+    gazePrev = { d: d.clone(), t: now };
+    if (!prev || now - prev.t > 2000) return;
+    if (THREE.MathUtils.radToDeg(prev.d.angleTo(d)) / ((now - prev.t) / 1000) > 40) return;
+    const targets = [];
+    for (const rec of items.values()) if (rec.content && rec.data.kind !== 'portal') targets.push(rec.content.object3D);
+    for (const n of notes.values()) targets.push(n.el.object3D);
+    document.querySelectorAll('.pinnable').forEach((e) => targets.push(e.object3D));
+    gazeRay.set(o, d);
+    const hit = gazeRay.intersectObjects(targets, true).find((h) => shown(h.object) && !(h.object.userData && (h.object.userData.cutCap || h.object.userData.heat)));
+    if (!hit) return;
+    const msg = { type: 'heat-gaze', w: hit.point.toArray().map((v) => +v.toFixed(3)), at: o.toArray().map((v) => +v.toFixed(3)) };
+    const owner = [...items.values()].find((r) => r.content && isInside(hit.object, r.content.object3D));
+    const note = !owner && [...notes.values()].find((n) => isInside(hit.object, n.el.object3D));
+    if (owner && owner.data.kind === 'pdf' && hit.uv) {
+      Object.assign(msg, { t: 'pdf', id: owner.data.id, pg: owner.data.page || 1, u: +hit.uv.x.toFixed(4), v: +hit.uv.y.toFixed(4) });
+    } else if (owner && owner.data.kind === 'model' && owner.size) {
+      const lp = owner.content.object3D.worldToLocal(hit.point.clone());
+      const cs = Math.max(owner.size.x, owner.size.y, owner.size.z) / 24;
+      Object.assign(msg, { t: 'model', id: owner.data.id, cs: +cs.toPrecision(6), c: lp.toArray().map((v) => Math.floor(v / cs)) });
+    } else msg.t = note ? 'note' : 'hall';
+    send(msg);
+  }
+  const isInside = (o, root) => { for (let x = o; x; x = x.parent) if (x === root) return true; return false; };
+
+  // Showing the maps (admin): positions as a glow on the floor; head direction as a glow on each
+  // PDF page and as soft dots on models and in the hall. Colours: blue (little) to red (most).
+  let heatView = 'off', heatTimer = null, heatObjs = [], heatData = null;
+  function setHeatView(v) {
+    heatView = v;
+    clearInterval(heatTimer); heatTimer = null;
+    if (v === 'off') { clearHeat(); heatData = null; return; }
+    requestHeat();
+    heatTimer = setInterval(requestHeat, 4000); // live while it is shown
+  }
+  const requestHeat = () => send({ type: 'heat-get' });
+  function clearHeat() {
+    for (const o of heatObjs) {
+      if (o.parent) o.parent.remove(o);
+      if (o.geometry) o.geometry.dispose();
+      if (o.material) { if (o.material.map) o.material.map.dispose(); o.material.dispose(); }
+    }
+    heatObjs = [];
+  }
+  function heatColor(t) { // 0..1 -> [r, g, b, a]
+    const stops = [[0, [40, 90, 255, 0]], [0.15, [40, 90, 255, 0.45]], [0.35, [24, 192, 200, 0.6]], [0.55, [60, 200, 74, 0.7]], [0.78, [245, 208, 32, 0.8]], [1, [232, 69, 44, 0.88]]];
+    for (let i = 1; i < stops.length; i++) {
+      if (t <= stops[i][0]) {
+        const [t0, a] = stops[i - 1], [t1, b] = stops[i];
+        const f = (t - t0) / (t1 - t0);
+        return a.map((v, k) => v + (b[k] - v) * f);
+      }
+    }
+    return stops[stops.length - 1][1];
+  }
+  // A blurred heat image from grid cells: cells = [[gx, gy, value]], grid w x h, image scale px per cell.
+  function heatCanvas(cells, w, h, scale, max, radius) {
+    const W = w * scale, H = h * scale, acc = new Float32Array(W * H);
+    const r = Math.max(1, Math.round(radius * scale));
+    for (const [gx, gy, val] of cells) {
+      const cx = (gx + 0.5) * scale, cy = (gy + 0.5) * scale;
+      for (let y = Math.max(0, Math.floor(cy - r)); y < Math.min(H, Math.ceil(cy + r)); y++) {
+        for (let x = Math.max(0, Math.floor(cx - r)); x < Math.min(W, Math.ceil(cx + r)); x++) {
+          const d2 = ((x + 0.5 - cx) ** 2 + (y + 0.5 - cy) ** 2) / (r * r);
+          if (d2 < 1) acc[y * W + x] += val * Math.exp(-3 * d2);
+        }
+      }
+    }
+    let top = 0;
+    for (let i = 0; i < acc.length; i++) if (acc[i] > top) top = acc[i];
+    const c = document.createElement('canvas');
+    c.width = W; c.height = H;
+    const ctx = c.getContext('2d'), img = ctx.createImageData(W, H);
+    for (let i = 0; i < acc.length; i++) {
+      if (!acc[i]) continue;
+      const [rr, gg, bb, aa] = heatColor(Math.sqrt(Math.min(1, acc[i] / (top || 1))));
+      img.data[i * 4] = rr; img.data[i * 4 + 1] = gg; img.data[i * 4 + 2] = bb; img.data[i * 4 + 3] = aa * 255;
+    }
+    ctx.putImageData(img, 0, 0);
+    return c;
+  }
+  function heatPlane(canvasEl, w, h) {
+    const tex = new THREE.CanvasTexture(canvasEl);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, toneMapped: false, side: THREE.DoubleSide });
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+    m.userData.heat = true; m.raycast = () => {};
+    m.renderOrder = 3;
+    heatObjs.push(m);
+    return m;
+  }
+  let dotTex = null;
+  function heatDots(points, size, onTop) { // points: [[x, y, z, t]] in the parent's space
+    if (!dotTex) {
+      const c = document.createElement('canvas'); c.width = c.height = 64;
+      const g = c.getContext('2d'), gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+      gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.5, 'rgba(255,255,255,0.55)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+      g.fillStyle = gr; g.fillRect(0, 0, 64, 64);
+      dotTex = new THREE.CanvasTexture(c);
+    }
+    const pos = new Float32Array(points.length * 3), col = new Float32Array(points.length * 4);
+    points.forEach(([x, y, z, t], i) => {
+      pos.set([x, y, z], i * 3);
+      const [r, g, b, a] = heatColor(t);
+      col.set([r / 255, g / 255, b / 255, Math.max(0.35, a)], i * 4);
+    });
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(col, 4));
+    const mat = new THREE.PointsMaterial({ size, map: dotTex.clone(), vertexColors: true, transparent: true, depthWrite: false, depthTest: !onTop, toneMapped: false, sizeAttenuation: true });
+    mat.map.needsUpdate = true;
+    const pts = new THREE.Points(geo, mat);
+    pts.userData.heat = true; pts.raycast = () => {}; pts.renderOrder = 4; pts.frustumCulled = false;
+    heatObjs.push(pts);
+    return pts;
+  }
+  function drawHeat(m) {
+    heatData = m;
+    if (m.state) { heatAdmin = m.state; }
+    clearHeat();
+    if (heatView === 'pos') {
+      const S = HALL.half, cell = m.cells.pos, n = Math.round(2 * S / cell);
+      const cells = [];
+      let max = 0;
+      for (const [k, v] of Object.entries(m.pos)) {
+        const [i, j] = k.split(',').map(Number);
+        const gx = i + n / 2, gy = j + n / 2;
+        if (gx >= 0 && gx < n && gy >= 0 && gy < n) { cells.push([gx, gy, v]); max = Math.max(max, v); }
+      }
+      heatData.max = max;
+      if (cells.length) {
+        const plane = heatPlane(heatCanvas(cells, n, n, 4, max, 2.2), 2 * S, 2 * S);
+        plane.rotation.x = -Math.PI / 2;
+        plane.position.y = 0.035;
+        scene.object3D.add(plane);
+      }
+    } else if (heatView === 'gaze') {
+      let max = 0;
+      const bump = (v) => { if (v > max) max = v; };
+      for (const doc of Object.values(m.pdf)) for (const pg of Object.values(doc)) Object.values(pg).forEach(bump);
+      for (const mod of Object.values(m.model)) Object.values(mod.cells).forEach(bump);
+      Object.values(m.world).forEach(bump);
+      heatData.max = max;
+      if (!max) { syncHeatText(); return; }
+      const norm = (v) => Math.sqrt(v / max);
+      for (const rec of items.values()) {
+        const d = rec.data;
+        if (d.kind === 'pdf' && m.pdf[d.id] && m.pdf[d.id][d.page || 1]) {
+          const G = m.cells.pdf, cells = [];
+          let top = 0;
+          for (const [k, v] of Object.entries(m.pdf[d.id][d.page || 1])) { const [u, vv] = k.split(',').map(Number); cells.push([u, G - 1 - vv, v]); top = Math.max(top, v); }
+          const pw = Number(rec.content.getAttribute('width')), ph = Number(rec.content.getAttribute('height'));
+          const plane = heatPlane(heatCanvas(cells, G, G, 6, top, 2.5), pw, ph);
+          plane.material.opacity = 0.35 + 0.65 * Math.sqrt(top / max); // fainter where fewer people looked overall
+          const p = rec.content.object3D.position;
+          plane.position.set(p.x, p.y, p.z + 0.006);
+          rec.inner.object3D.add(plane);
+        } else if (d.kind === 'model' && m.model[d.id] && rec.content) {
+          const mod = m.model[d.id], cs = mod.cs;
+          const pts = Object.entries(mod.cells).map(([k, v]) => { const [i, j, kk] = k.split(',').map(Number); return [(i + 0.5) * cs, (j + 0.5) * cs, (kk + 0.5) * cs, norm(v)]; });
+          rec.content.object3D.add(heatDots(pts, cs * (d.s || 1) * 2.6, true)); // drawn over the model: hits sit on its surface
+        }
+      }
+      const wc = m.cells.world;
+      const wpts = Object.entries(m.world).map(([k, v]) => { const [i, j, kk] = k.split(',').map(Number); return [(i + 0.5) * wc, (j + 0.5) * wc, (kk + 0.5) * wc, norm(v)]; });
+      if (wpts.length) scene.object3D.add(heatDots(wpts, wc * 2.2));
+    }
+    syncHeatText();
+  }
+  function heatStatusText() {
+    const st = heatAdmin || { pos: false, gaze: false, n: { pos: 0, gaze: 0 } };
+    const on = st.pos || st.gaze;
+    return `${on ? `Recording since ${new Date(st.since).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}. ` : 'Not recording. '}`
+      + `Saved so far: ${fmtDur(st.n.pos)} of positions (person-seconds) and ${st.n.gaze} head-direction samples. Everyone sees a "Recording" notice while it is on.`;
+  }
+  const heatMaxText = () => (heatData && heatData.max ? (heatView === 'pos' ? `most: ${fmtDur(heatData.max)} in one spot` : `most: ${heatData.max} looks at one spot`) : 'no data yet');
+  function syncHeatText() {
+    const s1 = document.querySelector('#heatStatus'), s2 = document.querySelector('#heatMax');
+    if (s1) s1.textContent = heatStatusText();
+    if (s2) s2.textContent = heatMaxText();
+  }
+  function fmtDur(sec) { return sec >= 3600 ? `${(sec / 3600).toFixed(1)} h` : sec >= 60 ? `${Math.round(sec / 60)} min` : `${sec} s`; }
+  function heatControl(body) {
+    const st = heatAdmin || { pos: false, gaze: false, self: false, n: { pos: 0, gaze: 0 } };
+    const box = el('div', { class: 'heatctl' }, body);
+    el('span', { class: 'label' }, box).textContent = 'Research heatmaps (only you see these controls)';
+    const sw = (label, key) => {
+      const l = el('label', { class: 'check switch' }, box);
+      const i = el('input', { type: 'checkbox' }, l);
+      i.checked = !!st[key];
+      l.appendChild(document.createTextNode(' ' + label));
+      i.onchange = () => send({ type: 'heat-control', [key]: i.checked });
+    };
+    sw('Record where people stand', 'pos');
+    sw('Record where people point their heads', 'gaze');
+    sw('Include my own movement', 'self');
+    el('p', { class: 'fine', id: 'heatStatus' }, box).textContent = heatStatusText();
+    const show = el('div', { class: 'gfx' }, box);
+    el('span', { class: 'label' }, show).textContent = 'Show on the map';
+    const seg = el('div', { class: 'seg', role: 'group', 'aria-label': 'Heatmap shown' }, show);
+    [['off', 'Off'], ['pos', 'Standing'], ['gaze', 'Looking']].forEach(([v, label]) => {
+      const b = el('button', { type: 'button', 'aria-pressed': String(heatView === v) }, seg);
+      b.textContent = label;
+      b.onclick = () => { setHeatView(v); refreshPanel('people'); };
+    });
+    if (heatView !== 'off') {
+      el('div', { class: 'heat-legend' }, box);
+      const row = el('div', { class: 'heat-legend-row' }, box);
+      el('span', {}, row).textContent = 'less';
+      el('span', { id: 'heatMax' }, row).textContent = heatMaxText();
+    }
+    const actions = el('div', { class: 'actions' }, box);
+    const dl = el('button', { class: 'btn', type: 'button' }, actions);
+    dl.textContent = 'Download data (CSV)';
+    dl.onclick = async () => {
+      const r = await fetch(`/api/rooms/${encodeURIComponent(ROOM)}/heat.csv`, { headers: { 'X-Admin-Key': ADMIN } });
+      if (!r.ok) return toast('Could not download the heatmap data.', 4000);
+      const url = URL.createObjectURL(await r.blob());
+      const a = el('a', { href: url, download: `heatmap-${ROOM}.csv` }, document.body);
+      a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    };
+    const wipe = el('button', { class: 'btn danger', type: 'button' }, actions);
+    wipe.textContent = 'Wipe heatmaps';
+    wipe.onclick = () => {
+      if (!confirm(`Delete all heatmap data recorded in "${roomInfo.name}" (both maps and the CSV)? This cannot be undone.`)) return;
+      send({ type: 'heat-wipe' });
+    };
+  }
+
   const DEVICE_NAME = { headset: 'headset', phone: 'phone or tablet', desktop: 'computer' }[DEVICE];
   function drawControl(body) {
     const box = el('div', { class: 'drawdist' }, body);

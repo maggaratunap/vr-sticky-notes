@@ -133,6 +133,18 @@ details.fine li { margin-bottom: 6px; }
 .count { display: inline-flex; align-items: center; gap: 4px; color: var(--graphite-2); font-weight: 600; padding-left: 8px; border-left: 1px solid var(--hairline); flex: none; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--steel); flex: none; }
 .dot.live { background: #2fb36b; box-shadow: 0 0 0 3px rgba(47, 179, 107, 0.18); }
+.rec-chip { margin-right: auto; margin-left: 8px; color: #b4373f; font-weight: 650; }
+.rec-dot { width: 9px; height: 9px; border-radius: 50%; background: #d23b3b; flex: none; animation: recpulse 1.6s ease-in-out infinite; }
+@keyframes recpulse { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .rec-dot { animation: none; } }
+/* research heatmaps (admin, people panel) */
+.heatctl { margin: 6px 0 12px; padding: 12px; border-radius: 14px; background: rgba(210, 59, 59, 0.06); border: 1px solid rgba(210, 59, 59, 0.18); }
+.heatctl .label { display: block; margin: 0 0 6px; }
+.heatctl .switch { margin: 6px 0; font-weight: 500; }
+.heatctl .seg { margin: 8px 0 4px; }
+.heatctl .actions { margin-top: 10px; }
+.heat-legend { height: 10px; border-radius: 5px; margin: 8px 0 2px; background: linear-gradient(90deg, rgba(40, 90, 255, 0.35), #18c0c8, #3cc84a, #f5d020, #e8452c); }
+.heat-legend-row { display: flex; justify-content: space-between; font-size: 0.75rem; color: var(--steel); }
 @media (max-width: 520px) { .chip .lbl { display: none; } .chip:not(.room-chip) { width: 40px; padding: 0; justify-content: center; } }
 
 .dock {

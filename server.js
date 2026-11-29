@@ -182,6 +182,111 @@ function scheduleSave(room) {
   }, 400);
 }
 
+// ---------- research heatmaps (admin only) ----------
+// Two recordings per room, each switched on and off by the admin:
+//  - positions: once a second, where each person stands (0.5 m floor cells, seconds spent there)
+//  - head direction: twice a second each browser casts a ray from the centre of the view; when
+//    the head is fairly still and the ray hits something within 8 m it reports what it hit.
+//    Hits are counted per PDF page (32 x 32 grid), per model (cells in the model's own space,
+//    so they move with it) and elsewhere in the hall (0.25 m cells).
+// Totals live in heat.json (small); every sample is also written to heat-log.csv for analysis,
+// with an anonymous participant code instead of a name. Wiping deletes both.
+const HEAT_POS_CELL = 0.5, HEAT_WORLD_CELL = 0.25, HEAT_PDF_GRID = 32;
+const HEAT_CSV_HEAD = 'utc,participant,device,kind,x,y,z,target,booth,item,page,u,v,cell\r\n';
+function emptyHeat(rec) {
+  return { rec: rec || { pos: false, gaze: false, self: false, since: null }, n: { pos: 0, gaze: 0 }, pos: {}, pdf: {}, model: {}, world: {} };
+}
+const heatFile = (slug) => path.join(roomDir(slug), 'heat.json');
+const heatLog = (slug) => path.join(roomDir(slug), 'heat-log.csv');
+function heatOf(room) {
+  if (room.heat) return room.heat;
+  try { room.heat = Object.assign(emptyHeat(), JSON.parse(fs.readFileSync(heatFile(room.slug), 'utf8'))); } catch (e) { room.heat = emptyHeat(); }
+  room.heatLines = [];
+  return room.heat;
+}
+function saveHeatSoon(room) {
+  if (room.heatTimer) return;
+  room.heatTimer = setTimeout(async () => {
+    room.heatTimer = null;
+    if (!registry.has(room.slug) || !room.heat) return;
+    await fsp.mkdir(roomDir(room.slug), { recursive: true });
+    await writeJsonAtomic(heatFile(room.slug), room.heat);
+    const lines = room.heatLines.splice(0);
+    if (lines.length) {
+      const f = heatLog(room.slug);
+      const fresh = !fs.existsSync(f);
+      await fsp.appendFile(f, (fresh ? '\ufeff' + HEAT_CSV_HEAD : '') + lines.join('')).catch((e) => console.warn('heat log', e.message));
+    }
+  }, 5000);
+}
+const participantCode = (slug, key) => crypto.createHash('sha256').update(`${slug}|${key}|${ADMIN_KEY}`).digest('hex').slice(0, 10);
+const heatRecording = (heat, u) => !u.isAdmin || heat.rec.self;
+function heatLine(room, u, kind, w, extra) {
+  const e = extra || {};
+  const f = (v) => (v == null ? '' : typeof v === 'number' ? +v.toFixed(3) : csvCell(String(v)));
+  room.heatLines.push([new Date().toISOString(), participantCode(room.slug, u.key), u.device, kind, f(w[0]), f(w[1]), f(w[2]),
+    f(e.target), f(e.booth), f(e.item), f(e.page), f(e.u), f(e.v), f(e.cell)].join(',') + '\r\n');
+}
+const heatState = (heat) => ({ pos: heat.rec.pos, gaze: heat.rec.gaze, self: heat.rec.self, since: heat.rec.since, n: heat.n });
+// what everyone (not just the admin) is told: only that recording is on, for the on-screen notice
+const heatPublic = (heat) => ({ pos: heat.rec.pos, gaze: heat.rec.gaze, self: heat.rec.self });
+function sendHeatState(room) {
+  const heat = heatOf(room);
+  for (const c of room.clients.values()) {
+    if (!c.user) continue;
+    send(c, { type: 'heat-rec', rec: heatPublic(heat), admin: c.user.isAdmin ? heatState(heat) : undefined });
+  }
+}
+// positions: every second
+setInterval(() => {
+  for (const room of rooms.values()) {
+    if (!room.heat || !room.heat.rec.pos || !registry.has(room.slug)) continue;
+    const heat = room.heat;
+    let any = false;
+    for (const c of room.clients.values()) {
+      const u = c.user;
+      if (!u || !heatRecording(heat, u) || !u.p) continue;
+      const k = `${Math.floor(u.p[0] / HEAT_POS_CELL)},${Math.floor(u.p[2] / HEAT_POS_CELL)}`;
+      heat.pos[k] = (heat.pos[k] || 0) + 1;
+      heat.n.pos++;
+      heatLine(room, u, 'position', u.p);
+      any = true;
+    }
+    if (any) saveHeatSoon(room);
+  }
+}, 1000);
+function addGaze(room, u, m) {
+  const heat = heatOf(room);
+  if (!heat.rec.gaze || !heatRecording(heat, u)) return;
+  const w = vec(m.w, 3, 500); const at = vec(m.at, 3, 500);
+  if (!w || !at) return;
+  const cellKey = (c) => (Array.isArray(c) && c.length === 3 && c.every((v) => Number.isInteger(v) && Math.abs(v) < 100000) ? c.join(',') : null);
+  if (m.t === 'pdf') {
+    const it = room.items.get(m.id);
+    const uu = num(m.u, 1), vv = num(m.v, 1); const pg = Math.floor(Number(m.pg));
+    if (!it || it.kind !== 'pdf' || uu === null || vv === null || !(pg >= 1 && pg <= 10000)) return;
+    const k = `${clampInt(Math.floor(uu * HEAT_PDF_GRID), 0, HEAT_PDF_GRID - 1)},${clampInt(Math.floor(vv * HEAT_PDF_GRID), 0, HEAT_PDF_GRID - 1)}`;
+    const doc = heat.pdf[it.id] || (heat.pdf[it.id] = {});
+    const page = doc[pg] || (doc[pg] = {});
+    page[k] = (page[k] || 0) + 1;
+    heatLine(room, u, 'head', at, { target: 'pdf', booth: it.booth, item: it.name, page: pg, u: uu, v: vv });
+  } else if (m.t === 'model') {
+    const it = room.items.get(m.id); const k = cellKey(m.c); const size = num(m.cs, 1e6);
+    if (!it || it.kind !== 'model' || !k || !(size > 0)) return;
+    let mod = heat.model[it.id];
+    if (!mod || Math.abs(mod.cs - size) > size * 0.01) mod = heat.model[it.id] = { cs: size, cells: {} };
+    mod.cells[k] = (mod.cells[k] || 0) + 1;
+    heatLine(room, u, 'head', at, { target: 'model', booth: it.booth, item: it.name, cell: k.replace(/,/g, ' ') });
+  } else {
+    const k = `${Math.floor(w[0] / HEAT_WORLD_CELL)},${Math.floor(w[1] / HEAT_WORLD_CELL)},${Math.floor(w[2] / HEAT_WORLD_CELL)}`;
+    heat.world[k] = (heat.world[k] || 0) + 1;
+    heatLine(room, u, 'head', at, { target: m.t === 'note' ? 'note' : 'hall', cell: k.replace(/,/g, ' ') });
+  }
+  heat.n.gaze++;
+  saveHeatSoon(room);
+}
+const clampInt = (v, a, b) => Math.max(a, Math.min(b, v));
+
 // The uploader, the person who created the room, and the admin can replace or remove an object.
 function canManage(slug, it, key, admin) {
   if (admin) return true;
@@ -532,6 +637,17 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: true });
       }
       if (sub === '/upload' && m === 'POST') return handleUpload(req, res, slug, url);
+      if (sub === '/heat.csv' && m === 'GET') {
+        if (!isAdmin(req.headers['x-admin-key'])) return json(res, 403, { error: 'Only the admin can download heatmap data.' });
+        const room = getRoom(slug);
+        heatOf(room);
+        // include samples not yet written to disk
+        const pending = room.heatLines.join('');
+        let body = '';
+        try { body = await fsp.readFile(heatLog(slug), 'utf8'); } catch (e) { body = '\ufeff' + HEAT_CSV_HEAD; }
+        res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="heatmap-${slug}.csv"`, 'Cache-Control': 'no-store' });
+        return res.end(body + pending);
+      }
       if (sub === '/notes.csv' && m === 'GET') {
         const room = getRoom(slug);
         const rows = [['id', 'text', 'author', 'color', 'votes', 'booth', 'placed_on', 'pdf_page', 'created_utc', 'updated_utc', 'x', 'y', 'z']];
@@ -614,6 +730,7 @@ wss.on('connection', (ws, req) => {
         peers: [...room.clients.values()].filter((c) => c !== ws).map(publicPeer),
         items: [...room.items.values()].map((it) => itemFor(key, slug, it)),
         links: [...room.links.values()].map((l) => linkFor(key, l)),
+        heatRec: heatPublic(heatOf(room)), heat: ws.user.isAdmin ? heatState(heatOf(room)) : undefined,
         notes: [...room.notes.values()].map((n) => noteFor(key, ws.user.isAdmin, n))
       });
       broadcast(room, { type: 'peer-join', peer: publicPeer(ws) }, id);
@@ -732,6 +849,38 @@ wss.on('connection', (ws, req) => {
         for (const c of room.clients.values()) {
           send(c, { type: 'booth-links', by: u.name, byMe: c === ws, links: changed.map((l) => (l.url ? linkFor(c.user.key, l) : { booth: l.booth, url: null })) });
         }
+        break;
+      }
+      // research heatmaps: recording samples from everyone, controls and data for the admin only
+      case 'heat-gaze': addGaze(room, u, m); break;
+      case 'heat-control': {
+        if (!u.isAdmin) return send(ws, { type: 'error', message: 'Only the admin can control heatmap recording.' });
+        const heat = heatOf(room);
+        const was = heat.rec.pos || heat.rec.gaze;
+        for (const k of ['pos', 'gaze', 'self']) if (typeof m[k] === 'boolean') heat.rec[k] = m[k];
+        const now = heat.rec.pos || heat.rec.gaze;
+        if (now && !was) heat.rec.since = Date.now();
+        if (!now) heat.rec.since = null;
+        saveHeatSoon(room);
+        sendHeatState(room);
+        break;
+      }
+      case 'heat-get': {
+        if (!u.isAdmin) return;
+        const heat = heatOf(room);
+        send(ws, { type: 'heat-data', state: heatState(heat), pos: heat.pos, pdf: heat.pdf, model: heat.model, world: heat.world, cells: { pos: HEAT_POS_CELL, world: HEAT_WORLD_CELL, pdf: HEAT_PDF_GRID } });
+        break;
+      }
+      case 'heat-wipe': {
+        if (!u.isAdmin) return send(ws, { type: 'error', message: 'Only the admin can wipe heatmaps.' });
+        const heat = heatOf(room);
+        room.heat = emptyHeat(heat.rec);
+        if (room.heat.rec.since) room.heat.rec.since = Date.now();
+        room.heatLines = [];
+        clearTimeout(room.heatTimer); room.heatTimer = null;
+        fsp.unlink(heatLog(slug)).catch(() => {}).then(() => saveHeatSoon(room));
+        sendHeatState(room);
+        send(ws, { type: 'heat-wiped' });
         break;
       }
       case 'portal-add': {
