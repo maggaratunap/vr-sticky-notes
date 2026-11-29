@@ -247,6 +247,11 @@
       <span id="menuPageLbl" class="val"></span>
       <button type="button" id="menuNext" class="btn" aria-label="Next page">Next &rsaquo;</button>
     </div>
+    <div id="menuAnim" class="menu-anim" hidden>
+      <button type="button" id="animPlay" class="btn"><span id="animPlayIco" aria-hidden="true"></span> <span id="animPlayLbl">Pause</span></button>
+      <label class="check switch"><input type="checkbox" id="animLoop"> Loop</label>
+      <select id="animClip" aria-label="Animation"></select>
+    </div>
     <div class="menu-list">
       <button type="button" id="menuNote" class="menu-btn"><svg class="ico"><use href="#i-note"/></svg><span><b>Add sticky note here</b><small>Pins a note where you clicked</small></span></button>
       <button type="button" id="menuAdjust" class="menu-btn"><svg class="ico"><use href="#i-move"/></svg><span><b>Move, rotate or resize</b><small>Position, rotation and scale</small></span></button>

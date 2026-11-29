@@ -81,6 +81,8 @@
   const notes = new Map(); // id -> { data, el }
   const items = new Map(); // id -> { data, root, inner, content, size, ... }
   const boothLinks = new Map(); // booth number -> { url, label, author, mine }
+  let clockOffset = 0; // server clock minus this device's clock, in ms
+  const serverNow = () => Date.now() + clockOffset;
   let ws = null;
   let joined = false;
   let reconnectDelay = 1000;
@@ -275,6 +277,7 @@
       case 'welcome': {
         me.id = m.id;
         me.isAdmin = !!m.isAdmin;
+        if (m.now) clockOffset = m.now - Date.now(); // so shared animations line up on every device
         if (ADMIN) {
           if (me.isAdmin) store.set('vsn.admin', ADMIN);
           else { if (params.get('admin')) setTimeout(() => toast('That admin key was not accepted.', 4000), 3000); store.set('vsn.admin', ''); ADMIN = ''; }
@@ -1373,9 +1376,11 @@
     if (!rec) return;
     const pageChanged = patch.page != null && patch.page !== rec.data.page;
     const cutChanged = patch.cut !== undefined && JSON.stringify(patch.cut) !== JSON.stringify(rec.data.cut || null);
+    const animChanged = patch.anim !== undefined && JSON.stringify(patch.anim) !== JSON.stringify(rec.data.anim || null);
     Object.assign(rec.data, patch);
     applyItemTransform(rec);
     if (cutChanged) { applyCut(rec); if (sectionId === patch.id) syncSectionUI(); }
+    if (animChanged) applyAnim(rec);
     if (rec.data.kind === 'pdf' && pageChanged) { showPdfPage(rec); updatePdfNoteVisibility(rec); }
     updateBoothLabels();
     if (adjustId === patch.id) { syncAdjustUI(); refreshSelection(); }
@@ -1439,6 +1444,7 @@
     modelPicking(rec, mesh);
     if (rec.cut) clearCut(rec);
     applyCut(rec);
+    setupAnim(rec, mesh);
     buildCull(rec, mesh);
     refreshRaycasters();
     refreshSelection();
@@ -1530,7 +1536,7 @@
       rec.content.object3D.visible = !hideAll;
       changed = true;
     }
-    if (hideAll || c.parts.length < 2) return changed;
+    if (hideAll || c.parts.length < 2 || rec.anim) return changed; // moving parts: hide the model as a whole only
     let out = 0;
     for (const p of c.parts) {
       const d = D > 0 ? p.box.distanceToPoint(pos) : 0;
@@ -1554,6 +1560,94 @@
     if (changed && window.VSNLook) VSNLook.refreshShadows();
   }
   setInterval(cullModels, 150);
+
+  // ---------------- animated models ----------------
+  // Animations in an uploaded glTF play for everyone in step: the first clip starts on its own and
+  // loops. Anyone can pause, play, switch looping off (it then plays once and stops on the last
+  // frame) or pick another clip. Time comes from the server clock, so every device shows the same frame.
+  const ANIM_DEFAULT = { i: 0, p: true, l: true, pos: 0, at: null };
+  AFRAME.registerComponent('vsn-model-anim', {
+    tick() {
+      const rec = this.rec;
+      if (!rec || !rec.anim || (rec.cull && rec.cull.hidden)) return;
+      animFrame(rec);
+    }
+  });
+  function animState(rec) {
+    const a = Object.assign({}, ANIM_DEFAULT, rec.data.anim || {});
+    if (!rec.data.anim) a.at = rec.data.ts || 0; // never touched: playing since it was uploaded
+    if (!rec.anim.clips[a.i]) a.i = 0;
+    return a;
+  }
+  // Where the clip is now, in seconds, and whether a clip that does not loop has finished.
+  function animTime(rec) {
+    const a = animState(rec);
+    const dur = rec.anim.clips[a.i].duration || 0;
+    let t = a.p ? (serverNow() - (a.at || 0)) / 1000 : a.pos;
+    if (!(dur > 0)) return { t: 0, dur, ended: false, a };
+    if (a.l) return { t: ((t % dur) + dur) % dur, dur, ended: false, a };
+    return { t: clamp(t, 0, dur), dur, ended: a.p && t >= dur, a };
+  }
+  function animFrame(rec) {
+    const an = rec.anim;
+    const { t, a } = animTime(rec);
+    if (an.current !== a.i) {
+      if (an.action) an.action.stop();
+      an.action = an.mixer.clipAction(an.clips[a.i]);
+      an.action.setLoop(THREE.LoopRepeat, Infinity);
+      an.action.clampWhenFinished = true;
+      an.action.play();
+      an.current = a.i;
+    }
+    an.action.paused = false;
+    an.action.time = Math.min(t, Math.max(0, an.clips[a.i].duration - 1e-4));
+    an.mixer.update(0);
+    const ended = !a.l && a.p && t >= an.clips[a.i].duration;
+    if (ended !== !!an.ended) { an.ended = ended; if (an.moving !== undefined) applyAnimShadow(rec); if (menuItemId === rec.data.id) syncMenuAnim(rec); }
+  }
+  function applyAnimShadow(rec) {
+    const st = animTime(rec);
+    const moving = st.a.p && !st.ended;
+    if (rec.anim.moving === moving) return;
+    rec.anim.moving = moving;
+    rec.anim.mesh.traverse((o) => { if (o.isMesh && !(o.userData && o.userData.cutCap)) o.castShadow = !moving; });
+    if (window.VSNLook) VSNLook.refreshShadows();
+  }
+  function setupAnim(rec, mesh) {
+    rec.anim = null;
+    const clips = (mesh.animations || []).filter((c) => c && c.duration > 0 && c.tracks && c.tracks.length);
+    if (!clips.length) { rec.content.removeAttribute('vsn-model-anim'); return; }
+    rec.anim = { mixer: new THREE.AnimationMixer(mesh), clips, action: null, current: -1, mesh };
+    rec.content.setAttribute('vsn-model-anim', '');
+    rec.content.components['vsn-model-anim'].rec = rec;
+    applyAnim(rec);
+  }
+  // A moving model can't use the shadow map, which is only redrawn when something changes:
+  // it casts no shadow while it plays, and casts one again when paused or finished.
+  function applyAnim(rec) {
+    if (!rec.anim) return;
+    animFrame(rec);
+    if (rec.anim.moving === undefined) rec.anim.moving = null;
+    applyAnimShadow(rec);
+    if (menuItemId === rec.data.id) { if (scene.is('vr-mode')) openVrItemMenu(rec.data.id); else syncMenuAnim(rec); }
+  }
+  // Change the shared state from the current frame, so nothing jumps.
+  function sendAnim(id, change) {
+    const rec = items.get(id);
+    if (!rec || !rec.anim) return;
+    const { t, dur, ended, a } = animTime(rec);
+    const next = { i: a.i, p: a.p, l: a.l, pos: t };
+    Object.assign(next, change);
+    if (change.i !== undefined && change.i !== a.i) next.pos = 0;
+    if (change.p === true && ended) next.pos = 0; // Play after the end starts again
+    if (change.p === true && !a.l && !next.l && t >= dur) next.pos = 0;
+    next.at = next.p ? serverNow() - next.pos * 1000 : null;
+    itemPatch(id, { anim: next });
+  }
+  function animLabel(rec) {
+    const { a, ended } = animTime(rec);
+    return { play: !a.p || ended ? (ended ? 'Replay' : 'Play') : 'Pause', loop: a.l, name: rec.anim.clips[a.i].name || `Animation ${a.i + 1}`, i: a.i };
+  }
 
   // ---------------- section cuts ----------------
   // A cut is one clipping plane in the model's own space: axis y = horizontal (plan),
@@ -2268,6 +2362,7 @@
     $('#menuRemoveLbl').textContent = d.kind === 'pdf' ? 'Remove PDF' : 'Remove model';
     $('#menuSection').hidden = d.kind !== 'model';
     $('#menuPages').hidden = d.kind !== 'pdf';
+    syncMenuAnim(rec);
     if (d.kind === 'pdf') syncMenuPages(rec);
     $('#menuSectionSub').textContent = d.cut ? `On: ${cutLabel(d.cut)}` : 'Slice it horizontally or vertically';
     $('#menuReplace').disabled = !manage;
@@ -2282,6 +2377,34 @@
     $('#menuPrev').disabled = !rec.pages || (rec.data.page || 1) <= 1;
     $('#menuNext').disabled = !rec.pages || (rec.data.page || 1) >= rec.pages;
   }
+  // Animation controls in the object menu (models that have animations)
+  function syncMenuAnim(rec) {
+    const box = $('#menuAnim');
+    if (!rec || !rec.anim) { box.hidden = true; return; }
+    if (scene.is('vr-mode')) return;
+    box.hidden = false;
+    const L = animLabel(rec);
+    $('#animPlayLbl').textContent = L.play;
+    $('#animPlay').dataset.act = L.play;
+    $('#animPlay').setAttribute('aria-pressed', String(L.play === 'Pause'));
+    $('#animPlayIco').innerHTML = L.play === 'Pause' ? '&#10074;&#10074;' : '&#9654;';
+    $('#animLoop').checked = L.loop;
+    const sel = $('#animClip');
+    sel.hidden = rec.anim.clips.length < 2;
+    if (sel.dataset.for !== rec.data.id || sel.options.length !== rec.anim.clips.length) {
+      sel.innerHTML = '';
+      rec.anim.clips.forEach((c, i) => { const o = el('option', { value: String(i) }, sel); o.textContent = c.name || `Animation ${i + 1}`; });
+      sel.dataset.for = rec.data.id;
+    }
+    sel.value = String(L.i);
+  }
+  $('#animPlay').addEventListener('click', () => {
+    const rec = items.get(menuItemId);
+    if (!rec || !rec.anim) return;
+    sendAnim(menuItemId, { p: $('#animPlay').dataset.act !== 'Pause' }); // do what the button says
+  });
+  $('#animLoop').addEventListener('change', () => sendAnim(menuItemId, { l: $('#animLoop').checked }));
+  $('#animClip').addEventListener('change', () => sendAnim(menuItemId, { i: Number($('#animClip').value), p: true }));
   $('#menuPrev').addEventListener('click', () => turnPage(menuItemId, -1));
   $('#menuNext').addEventListener('click', () => turnPage(menuItemId, 1));
   function closeItemMenu(keepGhost) {
@@ -2736,6 +2859,7 @@
           info = `3D model · ${(rec.size.x * s).toFixed(1)} x ${(rec.size.z * s).toFixed(1)} x ${(rec.size.y * s).toFixed(1)} m · ${Math.abs(s - 1) < 1e-4 ? 'real scale' : `scale ${s < 1 ? '1:' + +(1 / s).toPrecision(3) : s.toPrecision(3) + 'x'}`}`;
         } else info = '3D model · loading';
         if (rec.cull && rec.cull.hidden) info += ` · hidden, farther than ${fmtDraw(drawDist)}`;
+        if (rec.anim) info += ` · ${rec.anim.clips.length} animation${rec.anim.clips.length > 1 ? 's' : ''}`;
         el('span', { class: 'meta' }, head).textContent = d.booth ? `Booth ${d.booth}` : d.author;
         el('div', { class: 'meta' }, li).textContent = d.kind === 'portal' ? info : `${info} · ${fmtMB(d.size || 0)} · ${d.author}`;
         const tools = el('div', { class: 'tools' }, li);
@@ -3014,7 +3138,8 @@
       manage ? { color: '#5b3439', hover: '#b4373f' } : { color: '#30353e', hover: '#30353e' }]);
     rows.push(['Close', () => closeItemMenu()]);
     const pdf = d.kind === 'pdf';
-    const W = 0.62, STEP = 0.09, HEAD = 0.2 + (pdf ? STEP : 0);
+    const anim = d.kind === 'model' && rec.anim;
+    const W = 0.62, STEP = 0.09, HEAD = 0.2 + (pdf || anim ? STEP : 0);
     const H = HEAD + rows.length * STEP + 0.03;
     // off to the side and low, so it never covers the object or its page arrows
     const root = vrPanelBase(W, H, itemTitle(d), describeItem(d), true);
@@ -3026,6 +3151,16 @@
       vrPageText.setAttribute('text', { value: '', align: 'center', color: '#ffffff', width: 0.3, wrapCount: 16 });
       vrButton(root, 'Next >', W / 2 - 0.11, y, 0.18, 0.075, () => turnPage(id, 1), { charSize: 0.026 });
       syncMenuPages(rec);
+    }
+    if (anim) {
+      const L = animLabel(rec);
+      const y = H / 2 - 0.2 - STEP / 2 + 0.02;
+      const many = rec.anim.clips.length > 1;
+      const bw = many ? 0.17 : 0.26;
+      const xs = many ? [-0.19, 0, 0.19] : [-0.14, 0.14];
+      vrButton(root, L.play, xs[0], y, bw, 0.075, () => sendAnim(id, { p: L.play !== 'Pause' }), { charSize: 0.026, color: '#2f6fc4', hover: '#4d8fe0' });
+      vrButton(root, L.loop ? 'Loop: on' : 'Loop: off', xs[1], y, bw, 0.075, () => sendAnim(id, { l: !L.loop }), { charSize: 0.024 });
+      if (many) vrButton(root, 'Next anim', xs[2], y, bw, 0.075, () => sendAnim(id, { i: (L.i + 1) % rec.anim.clips.length, p: true }), { charSize: 0.024 });
     }
     rows.forEach(([label, fn, opts], i) => vrButton(root, label, 0, H / 2 - HEAD - STEP / 2 - i * STEP + 0.02, W - 0.08, 0.075, fn, Object.assign({ charSize: 0.028 }, opts || {})));
     refreshPointersSoon();

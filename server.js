@@ -215,6 +215,18 @@ function linkFor(key, l) {
   return { booth: l.booth, url: l.url, label: l.label, author: l.author, ts: l.ts, mine: l.authorKey === key };
 }
 
+// Animation playback on a model, shared by everyone: which clip (i), playing (p), looping (l), and
+// where it is. While playing, 'at' is the server time when the clip was at 0 s; while paused, 'pos'
+// is the paused position in seconds. Clients send pos; the server works out 'at' with its own clock.
+function cleanAnim(a) {
+  if (!a || typeof a !== 'object') return null;
+  const i = Math.floor(Number(a.i));
+  const pos = Number(a.pos);
+  const out = { i: i >= 0 && i < 256 ? i : 0, p: a.p !== false, l: a.l !== false, pos: Number.isFinite(pos) && pos >= 0 ? Math.min(pos, 1e6) : 0 };
+  out.at = out.p ? Date.now() - Math.round(out.pos * 1000) : null;
+  return out;
+}
+
 // Section cut on a model: axis (y = horizontal, x or z = vertical), position 0-1 across the
 // model's bounding box, and which side is kept. null = no cut.
 function cleanCut(c) {
@@ -597,7 +609,7 @@ wss.on('connection', (ws, req) => {
       room.clients.set(id, ws);
       const reg = registry.get(slug);
       send(ws, {
-        type: 'welcome', id, isAdmin: ws.user.isAdmin,
+        type: 'welcome', id, isAdmin: ws.user.isAdmin, now: Date.now(),
         room: { slug, name: reg.name, desc: reg.desc, unlisted: !!reg.unlisted, mine: !!(reg.creatorKey && reg.creatorKey === key) },
         peers: [...room.clients.values()].filter((c) => c !== ws).map(publicPeer),
         items: [...room.items.values()].map((it) => itemFor(key, slug, it)),
@@ -686,8 +698,9 @@ wss.on('connection', (ws, req) => {
         const s = num(m.s, 1000); if (s !== null && s >= 0.0005) it.s = Math.round(s * 100000) / 100000;
         const pg = num(m.page, 10000); if (pg !== null && pg >= 1) it.page = Math.floor(pg);
         if (m.cut !== undefined && it.kind === 'model') it.cut = cleanCut(m.cut);
+        if (m.anim !== undefined && it.kind === 'model') it.anim = cleanAnim(m.anim);
         scheduleSave(room);
-        broadcast(room, { type: 'item-update', item: { id: it.id, p: it.p, ry: it.ry, s: it.s, page: it.page, cut: it.cut || null, by: u.name } });
+        broadcast(room, { type: 'item-update', item: { id: it.id, p: it.p, ry: it.ry, s: it.s, page: it.page, cut: it.cut || null, anim: it.anim || null, by: u.name } });
         break;
       }
       // A Google or Microsoft Forms link on a booth sign. Anyone can add one to a booth that has none; changing
