@@ -19,7 +19,7 @@ const DATA_DIR = env.DATA_DIR || path.join(__dirname, 'data');
 const ADMIN_KEY = env.ADMIN_KEY || '';
 const MAX_NOTES_PER_ROOM = Number(env.MAX_NOTES_PER_ROOM) || 500;
 const MAX_USERS_PER_ROOM = Number(env.MAX_USERS_PER_ROOM) || 16;
-const MAX_ITEMS_PER_ROOM = Number(env.MAX_ITEMS_PER_ROOM) || 60;
+const MAX_ITEMS_PER_ROOM = Number(env.MAX_ITEMS_PER_ROOM) || 75;
 const BOOTH_COUNT = 15; // each booth holds 1 model and 3 PDFs (the first on the back wall, then two stands)
 const SLOTS = { model: ['model'], pdf: ['wall', 'pdf1', 'pdf2'] };
 const MAX_ROOMS = Number(env.MAX_ROOMS) || 200;
@@ -33,6 +33,47 @@ let ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun1
 if (env.ICE_SERVERS) {
   try { ICE_SERVERS = JSON.parse(env.ICE_SERVERS); } catch (e) { console.warn('ICE_SERVERS is not valid JSON, using default STUN'); }
 }
+// Cloudflare Realtime TURN relay, for networks that block direct (peer-to-peer) voice and video.
+// Set TURN_KEY_ID and TURN_KEY_API_TOKEN (from the Cloudflare dashboard, Realtime > TURN). The server
+// asks Cloudflare for credentials that last 24 hours and hands them out with the app's settings,
+// fetching new ones every 6 hours. The relay also listens on port 443 (TLS), which networks rarely block.
+const TURN_KEY_ID = env.TURN_KEY_ID || '';
+const TURN_KEY_API_TOKEN = env.TURN_KEY_API_TOKEN || '';
+const TURN_API_BASE = env.TURN_API_BASE || 'https://rtc.live.cloudflare.com';
+const turnCache = { servers: null, at: 0, pending: null, failedAt: 0 };
+async function turnServers() {
+  if (!TURN_KEY_ID || !TURN_KEY_API_TOKEN) return null;
+  const now = Date.now();
+  if (turnCache.servers && now - turnCache.at < 6 * 3600e3) return turnCache.servers;
+  if (turnCache.pending) return turnCache.pending;
+  if (!turnCache.servers && now - turnCache.failedAt < 60e3) return null; // don't hammer the API after a failure
+  turnCache.pending = (async () => {
+    try {
+      const r = await fetch(`${TURN_API_BASE}/v1/turn/keys/${encodeURIComponent(TURN_KEY_ID)}/credentials/generate-ice-servers`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TURN_KEY_API_TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ttl: 86400 }),
+        signal: AbortSignal.timeout(8000)
+      });
+      if (!r.ok) throw new Error(`TURN credentials: HTTP ${r.status}`);
+      const data = await r.json();
+      const list = Array.isArray(data.iceServers) ? data.iceServers : [data.iceServers];
+      // port 53 is blocked by browsers and only makes them wait
+      const servers = list.filter(Boolean).map((s) => ({ ...s, urls: [].concat(s.urls).filter((u) => !/:53(\?|$)/.test(u)) })).filter((s) => s.urls.length);
+      if (!servers.some((s) => s.urls.some((u) => /^turns?:/.test(u)))) throw new Error('TURN credentials: no relay in the answer');
+      turnCache.servers = servers; turnCache.at = Date.now();
+      return servers;
+    } catch (e) {
+      console.warn(e.message || e);
+      turnCache.failedAt = Date.now();
+      return turnCache.servers; // keep using the last good set, if any
+    } finally {
+      turnCache.pending = null;
+    }
+  })();
+  return turnCache.pending;
+}
+if (TURN_KEY_ID) turnServers().then((s) => console.log(s ? 'TURN relay ready (Cloudflare)' : 'TURN relay not available, check TURN_KEY_ID and TURN_KEY_API_TOKEN'));
 
 const NOTE_COLORS = ['#ffe066', '#ff9ebb', '#a8e06c', '#8fd3fe', '#ffb870', '#d7b8ff'];
 const USER_COLORS = ['#e4572e', '#2e86ab', '#3bb273', '#f3a712', '#8e44ad', '#e84393', '#16a085', '#d35400'];
@@ -430,8 +471,10 @@ const server = http.createServer(async (req, res) => {
     if (p === '/healthz') { res.writeHead(200); return res.end('ok'); }
 
     if (p === '/api/config') {
+      const relay = await turnServers();
       return json(res, 200, {
-        iceServers: ICE_SERVERS, noteColors: NOTE_COLORS, userColors: USER_COLORS, maxText: MAX_TEXT,
+        iceServers: relay ? relay.concat(ICE_SERVERS.filter((s) => [].concat(s.urls).some((u) => /^turns?:/.test(u)))) : ICE_SERVERS,
+        relay: !!relay, noteColors: NOTE_COLORS, userColors: USER_COLORS, maxText: MAX_TEXT,
         maxModelMB: MAX_MODEL_BYTES / MB, maxPdfMB: MAX_PDF_BYTES / MB, booths: BOOTH_COUNT, avatar: AVATAR
       });
     }

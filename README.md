@@ -70,16 +70,25 @@ On the free plan the server goes to sleep when nobody has visited for a while (t
 | `DATA_DIR` | `./data` | Where rooms, notes and uploads are saved |
 | `ADMIN_KEY` | none | Open the site with `?admin=YOUR_KEY` to delete any note, object or room |
 | `ICE_SERVERS` | Google STUN | JSON list of STUN/TURN servers for voice (see below) |
+| `TURN_KEY_ID` / `TURN_KEY_API_TOKEN` | none | Cloudflare Realtime TURN key, for voice and video on networks that block it (see below) |
 | `MAX_MODEL_MB` / `MAX_PDF_MB` | `80` / `40` | Upload size limits |
 | `MAX_ROOM_MB` | `500` | Total upload storage per room |
-| `MAX_ITEMS_PER_ROOM` | `60` | Models, PDFs and doorways per room (15 booths x 3 files = 45) |
+| `MAX_ITEMS_PER_ROOM` | `75` | Models, PDFs and doorways per room (15 booths x 4 files = 60) |
 | `MAX_ROOMS` | `200` | Number of rooms |
 | `MAX_USERS_PER_ROOM` | `16` | People in one room at once |
 | `MAX_NOTES_PER_ROOM` | `500` | Notes per room |
 
 ### Voice on strict networks (campus Wi-Fi, some cellular)
 
-Voice and camera are peer-to-peer. On most networks that works with STUN. Some institutional, hotel and phone networks block it; then you need a TURN relay. You can tell when this happens: the people list shows "can't connect voice/camera" next to the person, and their camera screen says "Camera can't connect". Get credentials from a hosted TURN provider or run your own `coturn` server, and set:
+Voice and camera are peer-to-peer. On most networks that works with STUN. Some institutional, hotel and phone networks block it; then you need a TURN relay. You can tell when this happens: the people list shows "can't connect voice/camera" next to the person, their camera screen says "Camera can't connect", and a message says a network is blocking the direct connection.
+
+**Easiest: Cloudflare Realtime TURN** (first 1,000 GB a month free, then $0.05/GB; it also listens on port 443, which networks rarely block):
+
+1. Sign in to dash.cloudflare.com (a free account is fine), open **Realtime** (formerly Calls) > **TURN Server**, and create a TURN key. Copy its **Turn Token ID** and **API Token** (the token is shown once).
+2. In Render, open the service > **Environment** and add `TURN_KEY_ID` (the token ID) and `TURN_KEY_API_TOKEN` (the API token). Save; the service restarts.
+3. The log shows `TURN relay ready (Cloudflare)`. Browsers then get relay credentials (valid 24 hours, renewed every 6) with the app's settings, and fall back to the relay automatically when a direct connection is blocked. Everyone should reload the page once.
+
+**Any other TURN provider or your own `coturn` server:** set the servers directly:
 
 ```
 ICE_SERVERS=[{"urls":"stun:stun.l.google.com:19302"},{"urls":"turn:turn.example.com:443?transport=tcp","username":"USER","credential":"PASS"}]

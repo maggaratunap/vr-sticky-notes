@@ -334,6 +334,19 @@ body.sheet-open .a-enter-vr { display: none !important; }
 .chips.pick button[aria-pressed="true"] { background: var(--graphite); color: #fff; border-color: var(--graphite); }
 .switch { margin: 4px 0 6px; font-weight: 600; color: var(--graphite); }
 
+/* Phones: a compact object menu that scrolls, so the object stays in view above it */
+@media (max-width: 639px) {
+  #itemMenu .sheet { max-height: 44vh; padding-top: 0; overscroll-behavior: contain; }
+  #itemMenu .sheet-head { position: sticky; top: 0; z-index: 2; margin: 0 -18px 6px; padding: 12px 18px 8px; background: rgba(247, 248, 250, 0.97); border-bottom: 1px solid var(--hairline); }
+  #itemMenu .sheet-head .fine { font-size: 0.75rem; }
+  #itemMenu .menu-pages { margin-bottom: 6px; }
+  #itemMenu .menu-pages .btn { min-height: 36px; }
+  #itemMenu .menu-list { gap: 5px; }
+  #itemMenu .menu-btn { padding: 8px 12px; min-height: 44px; }
+  #itemMenu .menu-btn small { display: none; }
+  #itemMenu #menuHint { margin: 8px 0 0; font-size: 0.78rem; }
+}
+
 /* Phones: a compact adjust panel so the object stays visible above it */
 @media (max-width: 639px) {
   .adjust { max-height: 50vh; padding-top: 12px; }
