@@ -1428,10 +1428,136 @@
 
   // Re-centre a model so its footprint centre sits on the item origin and its base on the floor.
   // Exported Revit models often sit far from the origin, at survey coordinates.
+  // ---------------- making heavy models light ----------------
+  // Revit exports usually come in as thousands of separate objects (every mullion, panel and
+  // fitting), and each one costs a draw call every frame, which is what slows headsets down. When a
+  // model has many objects and does not animate, the ones that share a material are merged into one
+  // mesh: a typical export drops from thousands of draw calls to a few dozen, and looks the same.
+  const MERGE_OVER = 24; // models with more objects than this are merged
+  function mergeModel(root) {
+    root.updateMatrixWorld(true);
+    const inv = new THREE.Matrix4().copy(root.matrixWorld).invert();
+    const groups = new Map();
+    let before = 0;
+    root.traverse((o) => {
+      if (!o.isMesh) return;
+      before++;
+      const g = o.geometry, m = o.material;
+      if (o.isSkinnedMesh || o.isInstancedMesh || Array.isArray(m) || !m || !g || !g.attributes.position) return;
+      if ((g.morphAttributes && Object.keys(g.morphAttributes).length) || (g.groups && g.groups.length > 1)) return;
+      const names = Object.keys(g.attributes).sort();
+      const key = `${m.uuid}|${names.map((nm) => nm + g.attributes[nm].itemSize).join(',')}`;
+      if (!groups.has(key)) groups.set(key, { mat: m, names, list: [] });
+      groups.get(key).list.push({ o, mtx: new THREE.Matrix4().multiplyMatrices(inv, o.matrixWorld) });
+    });
+    if (before <= MERGE_OVER) return null;
+    const users = new Map(); // geometry -> meshes still using it
+    root.traverse((o) => { if (o.isMesh && o.geometry) users.set(o.geometry, (users.get(o.geometry) || 0) + 1); });
+    const v = new THREE.Vector3(), v4 = new THREE.Vector4(), nm3 = new THREE.Matrix3();
+    let merged = 0;
+    for (const grp of groups.values()) {
+      if (grp.list.length < 2) continue;
+      let verts = 0, idx = 0;
+      for (const { o } of grp.list) { const g = o.geometry; verts += g.attributes.position.count; idx += g.index ? g.index.count : g.attributes.position.count; }
+      const out = {};
+      for (const nm of grp.names) out[nm] = new Float32Array(verts * grp.list[0].o.geometry.attributes[nm].itemSize);
+      const index = verts > 65535 ? new Uint32Array(idx) : new Uint16Array(idx);
+      let vo = 0, io = 0;
+      for (const { o, mtx } of grp.list) {
+        const g = o.geometry, P = g.attributes.position, count = P.count;
+        nm3.getNormalMatrix(mtx);
+        for (const nm of grp.names) {
+          const A = g.attributes[nm], sz = A.itemSize, dst = out[nm];
+          for (let i = 0; i < count; i++) {
+            const d = (vo + i) * sz;
+            if (nm === 'position') { v.fromBufferAttribute(A, i).applyMatrix4(mtx); dst[d] = v.x; dst[d + 1] = v.y; dst[d + 2] = v.z; }
+            else if (nm === 'normal') { v.fromBufferAttribute(A, i).applyMatrix3(nm3).normalize(); dst[d] = v.x; dst[d + 1] = v.y; dst[d + 2] = v.z; }
+            else if (nm === 'tangent') { v4.fromBufferAttribute(A, i); v.set(v4.x, v4.y, v4.z).transformDirection(mtx); dst[d] = v.x; dst[d + 1] = v.y; dst[d + 2] = v.z; dst[d + 3] = v4.w; }
+            else { dst[d] = A.getX(i); if (sz > 1) dst[d + 1] = A.getY(i); if (sz > 2) dst[d + 2] = A.getZ(i); if (sz > 3) dst[d + 3] = A.getW(i); }
+          }
+        }
+        const flip = mtx.determinant() < 0; // mirrored objects: keep their faces pointing outward
+        const tri = (a, b, c) => { index[io++] = a + vo; if (flip) { index[io++] = c + vo; index[io++] = b + vo; } else { index[io++] = b + vo; index[io++] = c + vo; } };
+        if (g.index) { const a = g.index.array; for (let i = 0; i + 2 < a.length; i += 3) tri(a[i], a[i + 1], a[i + 2]); }
+        else for (let i = 0; i + 2 < count; i += 3) tri(i, i + 1, i + 2);
+        vo += count;
+      }
+      const geo = new THREE.BufferGeometry();
+      for (const nm of grp.names) geo.setAttribute(nm, new THREE.BufferAttribute(out[nm], grp.list[0].o.geometry.attributes[nm].itemSize));
+      geo.setIndex(new THREE.BufferAttribute(index.subarray(0, io), 1));
+      geo.computeBoundingBox(); geo.computeBoundingSphere();
+      const mesh = new THREE.Mesh(geo, grp.mat);
+      mesh.name = grp.mat.name || 'merged';
+      mesh.renderOrder = grp.list[0].o.renderOrder;
+      root.add(mesh);
+      for (const { o } of grp.list) {
+        if (o.parent) o.parent.remove(o);
+        const n = (users.get(o.geometry) || 1) - 1;
+        users.set(o.geometry, n);
+        if (n === 0) o.geometry.dispose();
+      }
+      merged++;
+    }
+    let after = 0;
+    root.traverse((o) => { if (o.isMesh) after++; });
+    return { before, after, groups: merged };
+  }
+  // On headsets and phones, textures larger than 2048 px are scaled down when the model loads
+  // (an 8K texture needs about 350 MB of graphics memory; at 2K it is about 22 MB).
+  const TEX_MAX = DEVICE === 'desktop' ? 0 : 2048;
+  function capTextures(root) {
+    if (!TEX_MAX) return 0;
+    const done = new Set();
+    let n = 0;
+    root.traverse((o) => {
+      if (!o.isMesh) return;
+      for (const m of [].concat(o.material)) {
+        if (!m) continue;
+        for (const k of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'aoMap', 'alphaMap', 'bumpMap']) {
+          const t = m[k], img = t && t.image;
+          if (!t || done.has(t) || !img || !(img.width > TEX_MAX || img.height > TEX_MAX)) continue;
+          done.add(t);
+          const sc = TEX_MAX / Math.max(img.width, img.height);
+          const c = document.createElement('canvas');
+          c.width = Math.max(1, Math.round(img.width * sc)); c.height = Math.max(1, Math.round(img.height * sc));
+          try { c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); } catch (e) { continue; }
+          if (img.close) try { img.close(); } catch (e) { /* ImageBitmap */ }
+          t.image = c; t.needsUpdate = true; n++;
+        }
+      }
+    });
+    return n;
+  }
+  // What a model costs to draw, for the Objects list (and a warning when it is heavy for headsets).
+  function modelStats(root) {
+    let parts = 0, tris = 0, texBytes = 0;
+    const seen = new Set();
+    root.traverse((o) => {
+      if (!o.isMesh || (o.userData && o.userData.cutCap)) return;
+      parts++;
+      const g = o.geometry;
+      if (g) tris += (g.index ? g.index.count : g.attributes.position ? g.attributes.position.count : 0) / 3;
+      for (const m of [].concat(o.material)) {
+        if (!m) continue;
+        for (const k of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'aoMap', 'alphaMap', 'bumpMap']) {
+          const t = m[k];
+          if (t && t.image && !seen.has(t)) { seen.add(t); texBytes += (t.image.width || 0) * (t.image.height || 0) * 4 * 1.33; }
+        }
+      }
+    });
+    const heavy = tris > 500000 || parts > 300 || texBytes > 200 * 1048576;
+    return { parts, tris: Math.round(tris), texMB: Math.round(texBytes / 1048576), heavy };
+  }
+  const fmtK = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
+
   function onModelLoaded(rec) {
     const mesh = rec.content.getObject3D('mesh');
     if (!mesh) return;
     mesh.position.set(0, 0, 0);
+    rec.root.object3D.updateMatrixWorld(true);
+    const animated = (mesh.animations || []).some((c) => c && c.tracks && c.tracks.length);
+    rec.merge = animated || params.get('merge') === 'off' ? null : mergeModel(mesh);
+    rec.texScaled = capTextures(mesh);
     rec.root.object3D.updateMatrixWorld(true);
     const box = new THREE.Box3();
     const inv = new THREE.Matrix4().copy(rec.content.object3D.matrixWorld).invert();
@@ -1452,6 +1578,8 @@
     applyCut(rec);
     setupAnim(rec, mesh);
     buildCull(rec, mesh);
+    rec.stats = modelStats(mesh);
+    if (rec.merge) console.info(`"${itemTitle(rec.data)}": ${rec.merge.before} objects merged into ${rec.merge.after}`);
     refreshRaycasters();
     refreshSelection();
     if (adjustId === rec.data.id) syncAdjustUI();
@@ -1467,6 +1595,8 @@
         send({ type: 'item-update', id: rec.data.id, s: +(6 / maxDim).toPrecision(4) });
         toast(maxDim > 18 ? 'Large model: scaled down to fit the room. Use "1:1" in Objects for real size.' : 'Small model: scaled up to be visible. Use "1:1" in Objects for real size.', 6000);
       } else toast(`"${itemTitle(rec.data)}" is ready.`);
+      const st = rec.stats;
+      if (st && st.heavy) setTimeout(() => toast(`Heavy model: ${fmtK(st.tris)} triangles, ${st.parts} parts${st.texMB >= 16 ? `, ${st.texMB} MB of textures` : ''}. It may run slowly on headsets. Simplify it before export if you can (coarse detail, fewer families).`, 7000), 6200);
     }
     refreshPanel('objects');
   }
@@ -3130,6 +3260,7 @@
         } else info = '3D model · loading';
         if (rec.cull && rec.cull.hidden) info += ` · hidden, farther than ${fmtDraw(drawDist)}`;
         if (rec.anim) info += ` · ${rec.anim.clips.length} animation${rec.anim.clips.length > 1 ? 's' : ''}`;
+        if (rec.stats) info += ` · ${fmtK(rec.stats.tris)} triangles, ${rec.stats.parts} part${rec.stats.parts === 1 ? '' : 's'}${rec.merge ? ` (merged from ${rec.merge.before})` : ''}${rec.stats.texMB >= 16 ? `, ${rec.stats.texMB} MB of textures` : ''}${rec.stats.heavy ? ' · heavy for headsets' : ''}`;
         el('span', { class: 'meta' }, head).textContent = d.booth ? `Booth ${d.booth}` : d.author;
         el('div', { class: 'meta' }, li).textContent = d.kind === 'portal' ? info : `${info} · ${fmtMB(d.size || 0)} · ${d.author}`;
         const tools = el('div', { class: 'tools' }, li);
