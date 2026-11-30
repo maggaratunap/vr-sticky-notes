@@ -1446,7 +1446,7 @@
     mesh.position.set(-c.x, -box.min.y, -c.z);
     rec.size = box.getSize(new THREE.Vector3());
     rec.content.object3D.updateMatrixWorld(true);
-    if (window.VSNLook) VSNLook.shadows(mesh, true, true);
+    if (window.VSNLook) VSNLook.shadows(mesh, false, false); // uploaded models neither cast nor receive shadows
     modelPicking(rec, mesh);
     if (rec.cut) clearCut(rec);
     applyCut(rec);
@@ -1616,8 +1616,6 @@
     const moving = st.a.p && !st.ended;
     if (rec.anim.moving === moving) return;
     rec.anim.moving = moving;
-    rec.anim.mesh.traverse((o) => { if (o.isMesh && !(o.userData && o.userData.cutCap)) o.castShadow = !moving; });
-    if (window.VSNLook) VSNLook.refreshShadows();
   }
   function setupAnim(rec, mesh) {
     rec.anim = null;
@@ -1628,8 +1626,7 @@
     rec.content.components['vsn-model-anim'].rec = rec;
     applyAnim(rec);
   }
-  // A moving model can't use the shadow map, which is only redrawn when something changes:
-  // it casts no shadow while it plays, and casts one again when paused or finished.
+  // Whether the model is moving right now (playing and not finished).
   function applyAnim(rec) {
     if (!rec.anim) return;
     animFrame(rec);
