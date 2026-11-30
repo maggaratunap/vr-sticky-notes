@@ -1537,6 +1537,23 @@
     root.traverse((o) => { if (o.isMesh) after++; });
     return { before, after, groups: merged };
   }
+  // Pointing at a model (laser, mouse, gaze) tests a ray against its triangles every frame. A
+  // merged model can have 100,000+ triangles in one mesh, which is slow on a headset when you
+  // point straight at it, so each big mesh gets a spatial index (three-mesh-bvh) and ray tests
+  // only look at the few triangles near the ray.
+  function indexForRays(root) {
+    const lib = window.MeshBVHLib;
+    if (!lib) return 0;
+    let n = 0;
+    root.traverse((o) => {
+      if (!o.isMesh || o.isSkinnedMesh || !o.geometry || !o.geometry.attributes.position || o.geometry.boundsTree) return;
+      const g = o.geometry;
+      if ((g.index ? g.index.count : g.attributes.position.count) / 3 < 500) return; // small: plain test is fine
+      if (g.morphAttributes && Object.keys(g.morphAttributes).length) return;
+      try { g.boundsTree = new lib.MeshBVH(g); o.raycast = lib.acceleratedRaycast; n++; } catch (e) { reportProblem('bvh', e); }
+    });
+    return n;
+  }
   // On headsets and phones, textures larger than 2048 px are scaled down when the model loads
   // (an 8K texture needs about 350 MB of graphics memory; at 2K it is about 22 MB).
   const TEX_MAX = DEVICE === 'desktop' ? 0 : 2048;
@@ -1593,6 +1610,7 @@
     const animated = (mesh.animations || []).some((c) => c && c.tracks && c.tracks.length);
     rec.merge = animated || params.get('merge') === 'off' ? null : mergeModel(mesh);
     rec.texScaled = capTextures(mesh);
+    rec.bvh = indexForRays(mesh);
     rec.root.object3D.updateMatrixWorld(true);
     const box = new THREE.Box3();
     const inv = new THREE.Matrix4().copy(rec.content.object3D.matrixWorld).invert();
@@ -2628,6 +2646,7 @@
     return rec.size ? `${ratio} · ${(rec.size.x * s).toFixed(1)} x ${(rec.size.z * s).toFixed(1)} x ${(rec.size.y * s).toFixed(1)} m` : ratio;
   }
   function syncAdjustUI() {
+    if (vrAdjust && vrAdjust.id === adjustId) syncVrAdjust();
     const rec = adjustId && items.get(adjustId);
     if (!rec || $('#adjust').hidden) return;
     const d = rec.data;
@@ -2669,6 +2688,8 @@
     frameAboveSheet(id);
   }
   function closeAdjust() {
+    stopVrDrag();
+    vrAdjust = null;
     flushAdjust();
     adjustId = null;
     selectItem(null);
@@ -3655,24 +3676,112 @@
     syncSectionUI();
     refreshPointersSoon();
   }
+  // A slider for VR: point the laser at the bar and hold the trigger, then move the laser left or
+  // right. It follows the laser even if it slips off the bar, until the trigger is let go.
+  let vrDrag = null;
+  function vrSlider(parent, o) {
+    const g = el('a-entity', { position: `${o.x} ${o.y} 0.004` }, parent);
+    const w = o.w, H = 0.06;
+    const track = el('a-entity', { class: 'clickable vr-slider' }, g);
+    track.setAttribute('geometry', { primitive: 'plane', width: w + 0.06, height: H });
+    track.setAttribute('material', { color: '#262b33', shader: 'flat', opacity: 0, transparent: true });
+    const rail = el('a-entity', { position: '0 0 0.001' }, g);
+    rail.setAttribute('geometry', { primitive: 'plane', width: w, height: 0.014 });
+    rail.setAttribute('material', { color: '#4a515c', shader: 'flat' });
+    const fill = el('a-entity', { position: '0 0 0.002' }, g);
+    fill.setAttribute('material', { color: '#2f6fc4', shader: 'flat' });
+    const knob = el('a-entity', { position: '0 0 0.004' }, g);
+    knob.setAttribute('geometry', { primitive: 'circle', radius: 0.024, segments: 24 });
+    knob.setAttribute('material', { color: '#ffffff', shader: 'flat' });
+    [rail, fill, knob].forEach((e) => window.VSNLook && VSNLook.untoned(e));
+    const api = { value: o.value, dragging: false, track };
+    api.set = (v) => {
+      api.value = clamp(v, o.min, o.max);
+      const t = (api.value - o.min) / (o.max - o.min);
+      const fw = Math.max(0.001, t * w);
+      fill.setAttribute('geometry', { primitive: 'plane', width: fw, height: 0.014 });
+      fill.setAttribute('position', `${-w / 2 + fw / 2} 0 0.002`);
+      knob.setAttribute('position', `${-w / 2 + t * w} 0 0.004`);
+    };
+    api.set(o.value);
+    const plane = new THREE.Plane(), hit = new THREE.Vector3(), local = new THREE.Vector3();
+    const fromRay = (cursorEl) => {
+      const rc = cursorEl && cursorEl.components && cursorEl.components.raycaster;
+      if (!rc) return;
+      g.object3D.updateMatrixWorld(true);
+      const n = new THREE.Vector3(0, 0, 1).transformDirection(g.object3D.matrixWorld);
+      plane.setFromNormalAndCoplanarPoint(n, g.object3D.getWorldPosition(new THREE.Vector3()));
+      if (!rc.raycaster.ray.intersectPlane(plane, hit)) return;
+      local.copy(hit); g.object3D.worldToLocal(local);
+      let v = o.min + clamp((local.x + w / 2) / w, 0, 1) * (o.max - o.min);
+      if (o.step) v = Math.round(v / o.step) * o.step;
+      if (v !== api.value) { api.set(v); o.onInput(api.value); }
+    };
+    api.fromRay = fromRay;
+    track.addEventListener('mouseenter', () => knob.setAttribute('material', 'color', '#9cc3ff'));
+    track.addEventListener('mouseleave', () => { if (!api.dragging) knob.setAttribute('material', 'color', '#ffffff'); });
+    track.addEventListener('mousedown', (e) => {
+      const cursorEl = e.detail && e.detail.cursorEl;
+      if (!cursorEl || !cursorEl.components || !cursorEl.components.raycaster) return;
+      e.stopPropagation();
+      stopVrDrag();
+      api.dragging = true;
+      const end = () => stopVrDrag();
+      vrDrag = { api, cursorEl, end, timer: setInterval(() => fromRay(cursorEl), 33),
+        done: () => { api.dragging = false; knob.setAttribute('material', 'color', '#ffffff'); if (o.onCommit) o.onCommit(api.value); } };
+      ['triggerup', 'mouseup', 'selectend'].forEach((ev) => cursorEl.addEventListener(ev, end, { once: true }));
+      fromRay(cursorEl);
+    });
+    return api;
+  }
+  function stopVrDrag() {
+    if (!vrDrag) return;
+    const d = vrDrag; vrDrag = null;
+    clearInterval(d.timer);
+    ['triggerup', 'mouseup', 'selectend'].forEach((ev) => d.cursorEl.removeEventListener(ev, d.end));
+    d.done();
+  }
+  let vrAdjust = null; // the sliders of the open VR adjust panel
   function openVrAdjust(id) {
     const rec = items.get(id);
     if (!rec) return;
-    const W = 0.78;
-    const root = vrPanelBase(W, 0.56, `Adjust ${itemTitle(rec.data)}`, 'Size, rotation and position', true);
-    const row = (label, y) => { const t = el('a-entity', { position: `${-W / 2 + 0.04} ${y} 0.003` }, root); t.setAttribute('text', { value: label, color: '#aeb5bf', width: 0.5, wrapCount: 20, anchor: 'left' }); };
-    const b = (label, x, y, w, act) => vrButton(root, label, x, y, w, 0.07, () => adjustAction(act), { charSize: 0.026 });
-    row('Size', 0.12);
-    b('Smaller', -0.14, 0.12, 0.13, 's-'); b('Bigger', 0.0, 0.12, 0.13, 's+');
-    if (rec.data.kind === 'model') { b('1:1', 0.14, 0.12, 0.1, 's1'); b('Fit', 0.27, 0.12, 0.1, 'sfit'); }
-    row('Turn', 0.03);
-    b('Turn left', -0.14, 0.03, 0.13, 'r-'); b('Turn right', 0.0, 0.03, 0.13, 'r+');
-    if (rec.data.booth) b('Booth spot', 0.2, 0.03, 0.24, 'reset');
-    row('Move', -0.06);
-    b('Left', -0.17, -0.06, 0.1, 'm-l'); b('Right', -0.06, -0.06, 0.1, 'm-r'); b('Away', 0.05, -0.06, 0.1, 'm-f'); b('Closer', 0.16, -0.06, 0.1, 'm-b');
-    b('Up', 0.27, -0.06, 0.08, 'm-u'); b('Down', 0.27, -0.145, 0.08, 'm-d');
-    vrButton(root, 'Done', -0.1, -0.21, 0.3, 0.07, () => closeAdjust(), { color: '#2f6fc4', hover: '#4d8fe0', charSize: 0.03 });
+    const d = rec.data, model = d.kind === 'model';
+    const W = 0.8, H = 0.74;
+    const root = vrPanelBase(W, H, `Adjust ${itemTitle(d)}`, 'Hold the trigger on a bar and slide', true);
+    const text = (value, x, y, opts) => { const t = el('a-entity', { position: `${x} ${y} 0.004` }, root); t.setAttribute('text', Object.assign({ value, color: '#aeb5bf', width: 0.5, wrapCount: 22, anchor: 'left' }, opts || {})); return t; };
+    const b = (label, x, y, w, act) => vrButton(root, label, x, y, w, 0.065, () => adjustAction(act), { charSize: 0.024 });
+    const SW = W - 0.12;
+    const r = SCALE_RANGE[d.kind] || SCALE_RANGE.model;
+    // size (the slider moves on a log scale, like the one on screens)
+    text('Size', -W / 2 + 0.04, 0.22);
+    const vrScale = (r2) => font3d(scaleText(r2).replace(/ · /g, '   '));
+    const sizeVal = text(vrScale(rec), -W / 2 + 0.15, 0.22, { color: '#ffffff', width: 0.62, wrapCount: 44 });
+    const size = vrSlider(root, { x: 0, y: 0.16, w: SW, min: r[0], max: r[1], step: 0.005, value: Math.log10(d.s || 1),
+      onInput: (v) => adjustPatch(id, { s: +(10 ** v).toPrecision(5) }), onCommit: () => flushAdjust() });
+    if (model) { b('Real size 1:1', -0.14, 0.09, 0.24, 's1'); b('Fit the booth', 0.14, 0.09, 0.24, 'sfit'); }
+    // rotation
+    text('Turn', -W / 2 + 0.04, 0.01);
+    const rotVal = text(`${Math.round(d.ry || 0) % 360} deg`, -W / 2 + 0.15, 0.01, { color: '#ffffff', width: 0.62, wrapCount: 44 });
+    const rot = vrSlider(root, { x: 0, y: -0.05, w: SW, min: 0, max: 359, step: 1, value: Math.round(d.ry || 0) % 360,
+      onInput: (v) => adjustPatch(id, { ry: v }), onCommit: () => flushAdjust() });
+    // position: small steps, relative to where you look
+    text('Move', -W / 2 + 0.04, -0.13);
+    b('Left', -0.2, -0.13, 0.1, 'm-l'); b('Right', -0.09, -0.13, 0.1, 'm-r'); b('Away', 0.02, -0.13, 0.1, 'm-f'); b('Closer', 0.13, -0.13, 0.1, 'm-b');
+    b('Up', 0.27, -0.13, 0.09, 'm-u'); b('Down', 0.27, -0.205, 0.09, 'm-d');
+    if (d.booth) b('Back to booth spot', -0.09, -0.205, 0.32, 'reset');
+    vrButton(root, 'Done', 0, -0.3, 0.3, 0.07, () => { stopVrDrag(); closeAdjust(); }, { color: '#2f6fc4', hover: '#4d8fe0', charSize: 0.03 });
+    vrAdjust = { id, size, rot, sizeVal, rotVal, vrScale };
     refreshPointersSoon();
+  }
+  // keep the VR sliders in step with changes (yours, the buttons, or someone else's)
+  function syncVrAdjust() {
+    const a = vrAdjust, rec = a && items.get(a.id);
+    if (!rec || !vrPanel) return;
+    const d = rec.data;
+    if (!a.size.dragging) a.size.set(Math.log10(d.s || 1));
+    if (!a.rot.dragging) a.rot.set(Math.round(d.ry || 0) % 360);
+    a.sizeVal.setAttribute('text', { value: a.vrScale(rec) });
+    a.rotVal.setAttribute('text', { value: `${Math.round(d.ry || 0) % 360} deg` });
   }
 
   function closeVrPanel() {

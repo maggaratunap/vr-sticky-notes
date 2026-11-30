@@ -408,8 +408,9 @@ function sendItemToAll(room, it, type) {
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const AFRAME_FILE = path.join(__dirname, 'node_modules', 'aframe', 'dist', 'aframe-v1.8.0.min.js');
 const PDFJS_DIR = path.join(__dirname, 'node_modules', 'pdfjs-dist');
+const BVH_FILE = path.join(__dirname, 'node_modules', 'three-mesh-bvh', 'build', 'index.umd.cjs');
 const TYPES = {
-  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.cjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml',
   '.png': 'image/png', '.jpg': 'image/jpeg', '.glb': 'model/gltf-binary', '.gltf': 'model/gltf+json',
   '.obj': 'text/plain; charset=utf-8', '.pdf': 'application/pdf', '.bcmap': 'application/octet-stream',
@@ -681,6 +682,7 @@ const server = http.createServer(async (req, res) => {
     if (fileRoute) return serveFile(res, path.join(filesDir(fileRoute[1]), fileRoute[2]), 'public, max-age=31536000, immutable');
 
     if (p === '/vendor/aframe.min.js') return serveFile(res, AFRAME_FILE, 'public, max-age=86400');
+    if (p === '/vendor/three-mesh-bvh.js') return serveFile(res, BVH_FILE, 'public, max-age=86400');
     if (p.startsWith('/vendor/pdfjs/')) {
       const rel = p.slice('/vendor/pdfjs/'.length);
       if (!/^(legacy\/build\/pdf(\.worker)?\.min\.mjs|cmaps\/[\w.-]+|standard_fonts\/[\w.-]+)$/.test(rel)) { res.writeHead(404); return res.end(); }
