@@ -895,18 +895,38 @@
   const HALL = { half: 24, wallH: 12 };
   const C3D = { concrete: '#d4d8db', inlay: '#c7ccd0', plaster: '#f2f3f1', panel: '#f8f9f8', steel: '#8a929c', graphite: '#262b33', felt: '#dde1e4', blueprint: '#2f6fc4' };
   // Booths fill the bays between the wall columns (8 m apart); the corners limit the depth.
-  const BOOTH_W = 7.2, BOOTH_D = 4.25, BOOTH_H = 3.4, SIDE_H = 2.8, PLINTH = { r: 1.25, h: 0.25, z: 2.6 };
+  const BOOTH_W = 7.2, BOOTH_D = 4.25, BOOTH_H = 3.4, SIDE_H = 2.8, PLINTH = { r: 1.2, h: 0.45, x: 2.15, z: 2.75 };
   const BOOTHS = [];
   [16, 8, 0, -8, -16].forEach((z) => BOOTHS.push({ n: BOOTHS.length + 1, x: -HALL.half + 0.12, z, ry: 90 }));
   [-16, -8, 0, 8, 16].forEach((x) => BOOTHS.push({ n: BOOTHS.length + 1, x, z: -HALL.half + 0.12, ry: 0 }));
   [-16, -8, 0, 8, 16].forEach((z) => BOOTHS.push({ n: BOOTHS.length + 1, x: HALL.half - 0.12, z, ry: -90 }));
+  // Layout, seen from the entrance: the model on a pedestal on the right, the main PDF on the back
+  // wall (a little left of centre, so the model doesn't hide it), and two PDF stands along the left
+  // side, turned toward the entrance.
   const SLOT = {
-    wall: { x: 0, z: 0.14, ry: 0, label: 'Back wall' }, // the first PDF hangs on the back wall, larger
-    // side stands sit forward of the back wall and turn toward the entrance, clear of the wall PDF
-    pdf1: { x: -2.45, z: 1.55, ry: 30, label: 'PDF 1' },
-    pdf2: { x: 2.45, z: 1.55, ry: -30, label: 'PDF 2' },
-    model: { x: 0, z: PLINTH.z, y: PLINTH.h, ry: 0, label: 'Model' }
+    wall: { x: -0.5, z: 0.14, ry: 0, label: 'Back wall' }, // the first PDF hangs on the back wall, larger
+    pdf1: { x: -2.75, z: 1.05, ry: 50, label: 'PDF 1' },
+    pdf2: { x: -2.75, z: 2.75, ry: 70, label: 'PDF 2' },
+    model: { x: PLINTH.x, z: PLINTH.z, y: PLINTH.h, ry: 0, label: 'Model' }
   };
+  // Earlier booth layouts: anything still standing on an old spot is moved to its new one.
+  const OLD_SLOTS = {
+    model: [{ x: 0, z: 2.6 }, { x: 0, z: 2.55 }],
+    wall: [{ x: 0, z: 0.14 }],
+    pdf1: [{ x: -2.45, z: 1.55, ry: 30 }, { x: -2.25, z: 0.8, ry: 12 }],
+    pdf2: [{ x: 2.45, z: 1.55, ry: -30 }, { x: 2.25, z: 0.8, ry: -12 }]
+  };
+  function onOldSpot(rec) {
+    const d = rec.data, b = BOOTHS[d.booth - 1], olds = OLD_SLOTS[d.slot];
+    if (!b || !olds || !d.p) return false;
+    const a = THREE.MathUtils.degToRad(b.ry);
+    return olds.some((o) => {
+      const x = b.x + o.x * Math.cos(a) + o.z * Math.sin(a), z = b.z - o.x * Math.sin(a) + o.z * Math.cos(a);
+      const ry = ((b.ry + (o.ry || 0)) % 360 + 360) % 360;
+      const dry = Math.abs(((((d.ry || 0) - ry) % 360) + 540) % 360 - 180);
+      return Math.hypot(d.p[0] - x, d.p[2] - z) < 0.03 && dry < 1;
+    });
+  }
 
   // Size and height of a PDF on the booth's back wall: as large as fits between the booth floor
   // and the sign (up to 1.5x), its lower edge 0.9 m above the floor so it can be read over a model.
@@ -955,7 +975,7 @@
   function fitPatchFor(rec) {
     if (rec.data.kind !== 'model' || !rec.size) return null;
     const foot = Math.max(rec.size.x, rec.size.z), hgt = rec.size.y;
-    const s = Math.min(2.4 / foot, 3.0 / Math.max(hgt, 0.01));
+    const s = Math.min(2.2 / foot, 2.7 / Math.max(hgt, 0.01)); // fits the pedestal, clear of the booth sign
     if (Math.abs(s - (rec.data.s || 1)) < 0.001) return null;
     return +s.toPrecision(4);
   }
@@ -1191,10 +1211,10 @@
       put(planeGeo, M.oak, [0, 0.01, BOOTH_D / 2], [BOOTH_W - 0.05, BOOTH_D, 1], [-Math.PI / 2, 0, 0], false, true);
       put(planeGeo, aoM, [0, 0.014, 0.4], [BOOTH_W - 0.1, 0.6, 1], [-Math.PI / 2, 0, 0]);
       // plinth for the model (you can step onto it)
-      const pl = surface(g, `0 ${PLINTH.h / 2} ${PLINTH.z}`, 0, 0, 0, M.white, 'clickable floor', true, plinthGeo);
+      const pl = surface(g, `${PLINTH.x} ${PLINTH.h / 2} ${PLINTH.z}`, 0, 0, 0, M.white, 'clickable floor', true, plinthGeo);
       pl.addEventListener('click', onFloorClick);
-      put(ringGeo, M.blue, [0, PLINTH.h, PLINTH.z], null, [Math.PI / 2, 0, 0]);
-      floorDecal(L.T.contact(), 0, PLINTH.z, 3.5, 3.5, 0, 0.6, 0.013, gd);
+      put(ringGeo, M.blue, [PLINTH.x, PLINTH.h, PLINTH.z], null, [Math.PI / 2, 0, 0]);
+      floorDecal(L.T.contact(), PLINTH.x, PLINTH.z, 3.4, 3.4, 0, 0.6, 0.013, gd);
       [-2.4, 0, 2.4].forEach((tx, k) => {
         tmp.position.set(tx, BOOTH_H, 0.38); tmp.rotation.set(-0.5, 0, 0); tmp.updateMatrix();
         const m4 = new THREE.Matrix4().multiplyMatrices(new THREE.Matrix4().compose(gd.position, gd.quaternion, new THREE.Vector3(1, 1, 1)), tmp.matrix);
@@ -1579,6 +1599,7 @@
     setupAnim(rec, mesh);
     buildCull(rec, mesh);
     rec.stats = modelStats(mesh);
+    if (onOldSpot(rec)) resetToSlot(rec.data.id); // from an earlier booth layout
     if (rec.merge) console.info(`"${itemTitle(rec.data)}": ${rec.merge.before} objects merged into ${rec.merge.after}`);
     refreshRaycasters();
     refreshSelection();
@@ -2056,6 +2077,7 @@
       rec.doc = await lib.getDocument({ url: rec.data.url, cMapUrl: '/vendor/pdfjs/cmaps/', cMapPacked: true, standardFontDataUrl: '/vendor/pdfjs/standard_fonts/' }).promise;
       rec.pages = rec.doc.numPages;
       await showPdfPage(rec);
+      if (onOldSpot(rec)) resetToSlot(rec.data.id); // from an earlier booth layout
       updatePdfNoteVisibility(rec);
       if (justUploaded.has(rec.data.id)) {
         justUploaded.delete(rec.data.id);
