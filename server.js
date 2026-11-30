@@ -41,6 +41,7 @@ const TURN_KEY_ID = env.TURN_KEY_ID || '';
 const TURN_KEY_API_TOKEN = env.TURN_KEY_API_TOKEN || '';
 const TURN_API_BASE = env.TURN_API_BASE || 'https://rtc.live.cloudflare.com';
 const turnCache = { servers: null, at: 0, pending: null, failedAt: 0 };
+const clientLogRate = new Map(); // ip -> { n, t } (browser problem reports per minute)
 async function turnServers() {
   if (!TURN_KEY_ID || !TURN_KEY_API_TOKEN) return null;
   const now = Date.now();
@@ -587,6 +588,21 @@ const server = http.createServer(async (req, res) => {
   try {
     if (p === '/healthz') { res.writeHead(200); return res.end('ok'); }
 
+    // Problems reported by browsers (for example a PDF that won't open on a headset), so they show
+    // up in the server log. Short, rate-limited, nothing personal.
+    if (p === '/api/client-log' && m === 'POST') {
+      const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+      const now = Date.now();
+      const rl = clientLogRate.get(ip) || { n: 0, t: now };
+      if (now - rl.t > 60000) { rl.n = 0; rl.t = now; }
+      rl.n++; clientLogRate.set(ip, rl);
+      if (rl.n <= 20) {
+        const b = await readJsonBody(req, 4096).catch(() => ({}));
+        const t = (v, n) => String(v == null ? '' : v).replace(/[\r\n]+/g, ' ').slice(0, n);
+        console.warn(`[client] ${t(b.device, 12)} ${t(b.where, 40)}: ${t(b.msg, 300)} | ${t(b.ua, 160)}`);
+      }
+      res.writeHead(204); return res.end();
+    }
     if (p === '/api/config') {
       const relay = await turnServers();
       return json(res, 200, {

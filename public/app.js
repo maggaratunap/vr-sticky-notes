@@ -91,6 +91,21 @@
   let lastNoteColor = store.get('vsn.noteColor') || config.noteColors[0];
   const justUploaded = new Set();
 
+  // ---------------- problem reports ----------------
+  // Errors that would otherwise only show in a browser's developer console (which a headset
+  // doesn't have) are sent to the server log, so they can be read in the Render dashboard.
+  let reportsLeft = 12;
+  function reportProblem(where, e) {
+    if (reportsLeft-- <= 0) return;
+    const msg = e ? `${e.name || 'Error'}: ${e.message || e}` : 'unknown';
+    try {
+      fetch('/api/client-log', { method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
+        body: JSON.stringify({ where, msg: msg.slice(0, 300), ua: navigator.userAgent, device: typeof DEVICE === 'string' ? DEVICE : '' }) }).catch(() => {});
+    } catch (err) { /* offline */ }
+  }
+  window.addEventListener('error', (ev) => reportProblem('page', ev.error || { message: ev.message }));
+  window.addEventListener('unhandledrejection', (ev) => reportProblem('promise', ev.reason));
+
   // ---------------- toast ----------------
   let toastTimer;
   function toast(msg, ms = 2600) {
@@ -2074,7 +2089,12 @@
   async function loadPdf(rec) {
     try {
       const lib = await loadPdfjs();
-      rec.doc = await lib.getDocument({ url: rec.data.url, cMapUrl: '/vendor/pdfjs/cmaps/', cMapPacked: true, standardFontDataUrl: '/vendor/pdfjs/standard_fonts/' }).promise;
+      // Off-screen canvases and the browser's image decoder are switched off: standalone headset
+      // browsers have been unreliable with them, and pdf.js works without them.
+      const slow = setTimeout(() => { if (!rec.pages && rec.pageLabel) { rec.pageLabel.setAttribute('text', { value: 'Still loading...' }); reportProblem('pdf-slow', { message: `${itemTitle(rec.data)} not open after 25 s` }); } }, 25000);
+      rec.doc = await lib.getDocument({ url: rec.data.url, cMapUrl: '/vendor/pdfjs/cmaps/', cMapPacked: true, standardFontDataUrl: '/vendor/pdfjs/standard_fonts/',
+        isOffscreenCanvasSupported: false, isImageDecoderSupported: false }).promise;
+      clearTimeout(slow);
       rec.pages = rec.doc.numPages;
       await showPdfPage(rec);
       if (onOldSpot(rec)) resetToSlot(rec.data.id); // from an earlier booth layout
@@ -2098,7 +2118,8 @@
       refreshPanel('objects');
     } catch (e) {
       console.warn('pdf error', e);
-      rec.pageLabel && rec.pageLabel.setAttribute('text', { value: 'Could not open PDF' });
+      reportProblem('pdf-open', e);
+      rec.pageLabel && rec.pageLabel.setAttribute('text', { value: font3d(`Could not open PDF (${(e && e.name) || 'error'})`) });
     }
   }
 
@@ -2120,7 +2141,13 @@
       canvas.width = Math.floor(vp.width); canvas.height = Math.floor(vp.height);
       const ctx = canvas.getContext('2d');
       ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
-      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      try {
+        await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      } catch (e) {
+        reportProblem('pdf-page', e);
+        if (token === rec.renderToken) rec.pageLabel.setAttribute('text', { value: font3d(`Page ${pg}: could not draw (${(e && e.name) || 'error'})`) });
+        return;
+      }
       tex = new THREE.CanvasTexture(canvas);
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.anisotropy = 4;
