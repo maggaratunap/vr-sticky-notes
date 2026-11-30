@@ -289,6 +289,11 @@ function addGaze(room, u, m) {
 const clampInt = (v, a, b) => Math.max(a, Math.min(b, v));
 
 // The uploader, the person who created the room, and the admin can replace or remove an object.
+// Uploaded models and PDFs: anyone in the room can replace or remove them.
+// Room shortcuts and booth form links keep the stricter rule below.
+function canChangeItem(slug, it, key, admin) {
+  return it.kind === 'model' || it.kind === 'pdf' || canManage(slug, it, key, admin);
+}
 function canManage(slug, it, key, admin) {
   if (admin) return true;
   if (it.authorKey && key && it.authorKey === key) return true;
@@ -493,7 +498,7 @@ async function handleUpload(req, res, slug, url) {
   if (replaceId) {
     target = room.items.get(replaceId);
     if (!target || target.kind === 'portal') return json(res, 404, { error: 'That object no longer exists.' });
-    if (!canManage(slug, target, key, isAdmin(req.headers['x-admin-key']))) return json(res, 403, { error: 'Only the person who uploaded it, the room creator, or the admin can replace it.' });
+    if (!canChangeItem(slug, target, key, isAdmin(req.headers['x-admin-key']))) return json(res, 403, { error: 'Only the person who uploaded it, the room creator, or the admin can replace it.' });
     if (target.kind !== kind) return json(res, 415, { error: target.kind === 'pdf' ? 'Replace a PDF with another PDF.' : 'Replace a model with another model (.glb, .gltf or .obj).' });
   } else {
     if (room.items.size >= MAX_ITEMS_PER_ROOM) return json(res, 409, { error: 'This room has reached its object limit.' });
@@ -915,7 +920,7 @@ wss.on('connection', (ws, req) => {
       }
       case 'item-delete': {
         const it = room.items.get(m.id);
-        if (!it || !canManage(slug, it, u.key, u.isAdmin)) return send(ws, { type: 'error', message: 'Only the person who uploaded it, the room creator, or the admin can remove it.' });
+        if (!it || !canChangeItem(slug, it, u.key, u.isAdmin)) return send(ws, { type: 'error', message: 'Only the person who made this doorway, the room creator, or the admin can remove it.' });
         room.items.delete(it.id);
         for (const [nid, n] of room.notes) if (n.on === it.id) room.notes.delete(nid);
         if (it.file) fsp.unlink(path.join(filesDir(slug), it.file)).catch(() => {});

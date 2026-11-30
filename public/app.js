@@ -2528,7 +2528,8 @@
   let adjustId = null;
   let sectionId = null;
   let selection = null; // outline around the object being worked on
-  const canManage = (d) => !!(d && (d.mine || me.isAdmin || roomInfo.mine));
+  // Anyone can replace or remove uploaded models and PDFs; room shortcuts stay with whoever made them.
+  const canManage = (d) => !!(d && (d.kind === 'model' || d.kind === 'pdf' || d.mine || me.isAdmin || roomInfo.mine));
 
   function selectItem(id) {
     if (selection) { scene.object3D.remove(selection.helper); selection = null; }
@@ -3608,7 +3609,20 @@
     ];
     if (d.kind === 'model') rows.push([d.cut ? 'Section cut (on)' : 'Section cut', () => { closeItemMenu(); openSection(id); }]);
     rows.push([manage ? (d.kind === 'pdf' ? 'Remove PDF' : 'Remove model') : 'Remove (uploader only)',
-      () => { if (!manage) return vrToast('Only the uploader, room creator or admin can remove it. Uploaded it from another device? Link this headset from there (people button, "Your other devices").', 6000); closeItemMenu(); send({ type: 'item-delete', id }); },
+      (() => {
+        // two presses, since there is no confirmation box in VR
+        let armed = false;
+        return (b) => {
+          if (!manage) return vrToast('Only the person who made it, the room creator or the admin can remove it.', 5000);
+          if (!armed) {
+            armed = true;
+            b.setAttribute('text', { value: 'Press again to remove', wrapCount: 26 });
+            setTimeout(() => { armed = false; if (b.parentNode) b.setAttribute('text', { value: d.kind === 'pdf' ? 'Remove PDF' : 'Remove model' }); }, 4000);
+            return;
+          }
+          closeItemMenu(); send({ type: 'item-delete', id });
+        };
+      })(),
       manage ? { color: '#5b3439', hover: '#b4373f' } : { color: '#30353e', hover: '#30353e' }]);
     rows.push(['Close', () => closeItemMenu()]);
     const pdf = d.kind === 'pdf';
