@@ -309,6 +309,8 @@
         for (const id of [...items.keys()]) if (!incoming.has(id)) removeItem(id);
         m.items.forEach(addItem);
         m.notes.forEach(addNote);
+        for (const id of [...props.keys()]) removeProp(id);
+        (m.props || []).forEach(addProp);
         boothLinks.clear();
         (m.links || []).forEach((l) => boothLinks.set(l.booth, l));
         renderBoothLinks();
@@ -359,6 +361,12 @@
         replaceItem(m.item);
         break;
       case 'item-delete': removeItem(m.id); break;
+      case 'prop-add':
+        addProp(m.prop);
+        if (m.by === me.id && placing && !placing.moveId) toast(scene.is('vr-mode') ? 'Placed. Pull the trigger again for another, or press Y to finish.' : 'Placed. Click again for another, or press Esc to finish.', 2600);
+        break;
+      case 'prop-update': updateProp(m.prop); break;
+      case 'prop-delete': removeProp(m.id); break;
       case 'heat-rec': setHeatRec(m.rec, m.admin); break;
       case 'heat-data': drawHeat(m); break;
       case 'heat-wiped': toast('Heatmaps wiped. Recording continues if it is on.'); if (heatView !== 'off') requestHeat(); break;
@@ -1000,7 +1008,7 @@
     if (!rec || !rec.data.booth) return;
     const sp = slotPlacement(rec.data.booth, rec.data.slot, pdfAspect(rec));
     if (!sp) return;
-    const patch = { p: sp.p, ry: sp.ry };
+    const patch = { p: sp.p, ry: sp.ry, rx: 0, rz: 0 };
     if (rec.data.kind === 'model') { const fit = fitPatchFor(rec); if (fit) patch.s = fit; }
     else if (sp.s) patch.s = sp.s;
     itemPatch(id, patch);
@@ -1392,17 +1400,20 @@
     const cur = items.get(it.id);
     if (cur && cur.data.url === it.url) { updateItem(it); return; } // already showing this file
     const keep = [...notes.values()].filter((n) => n.data.on === it.id).map((n) => n.data);
+    const keepProps = [...props.values()].filter((pr) => pr.data.on === it.id).map((pr) => pr.data);
     const wasMenu = menuItemId === it.id;
     removeItem(it.id);
     addItem(it);
     keep.forEach(addNote);
+    keepProps.forEach(addProp);
     if (wasMenu) closeItemMenu();
   }
 
   function applyItemTransform(rec) {
     const d = rec.data;
     rec.root.object3D.position.fromArray(d.p);
-    rec.root.object3D.rotation.set(0, THREE.MathUtils.degToRad(d.ry || 0), 0);
+    const D2R = THREE.MathUtils.degToRad;
+    rec.root.object3D.rotation.set(D2R(d.rx || 0), D2R(d.ry || 0), D2R(d.rz || 0), 'YXZ'); // tilt only from grabbing in VR
     rec.inner.object3D.scale.setScalar(d.s || 1);
     for (const n of notes.values()) if (n.data.on === d.id) n.el.object3D.scale.setScalar(1 / (d.s || 1));
     if (rec.cut) updateCutWorld(rec);
@@ -1431,6 +1442,7 @@
     const rec = items.get(id);
     if (!rec) return;
     for (const [nid, n] of [...notes]) if (n.data.on === id) removeNote(nid);
+    for (const [pid, pr] of [...props]) if (pr.data.on === id) removeProp(pid);
     clearCut(rec);
     if (sectionId === id) { if (!$('#section').hidden) { $('#section').hidden = true; syncSheetState(); } closeSection(); }
     rec.textures.forEach((t) => t.dispose());
@@ -1846,7 +1858,20 @@
   const AXIS_I = { x: 0, y: 1, z: 2 };
   function cutValue(rec, cut) { // position of the cut in model units, measured from the box edge
     const len = rec.size[cut.a];
-    return { lo: cut.a === 'y' ? 0 : -len / 2, len, at: cut.t * len };
+    return { lo: cut.a === 'y' ? 0 : -len / 2, len, at: cutClamp(rec, cut).t * len };
+  }
+  // A cut never removes the whole model: some of it always stays, so it can still be pointed at
+  // and clicked. A plan cut keeps at least the bottom 0.5 m (the slab and site), and never less
+  // than 6% of the model; vertical cuts keep at least 6%.
+  function cutKeep(rec, cut) {
+    const len = rec && rec.size ? rec.size[cut.a] : 0;
+    return cut.a === 'y' && len > 0 ? clamp(0.5 / len, 0.06, 0.3) : 0.06;
+  }
+  function cutClamp(rec, cut) {
+    if (!cut) return cut;
+    const k = cutKeep(rec, cut);
+    const t = cut.f ? Math.min(cut.t, 1 - k) : Math.max(cut.t, k); // f: the high side stays
+    return t === cut.t ? cut : { ...cut, t: +t.toFixed(4) };
   }
   function setupCut(rec, mesh) {
     const world = new THREE.Plane();
@@ -2552,13 +2577,14 @@
   let menuPlace = null;
   let adjustId = null;
   let sectionId = null;
+  let vrCutSlider = null; // the cut position bar of the open VR section panel
   let selection = null; // outline around the object being worked on
   // Anyone can replace or remove uploaded models and PDFs; room shortcuts stay with whoever made them.
   const canManage = (d) => !!(d && (d.kind === 'model' || d.kind === 'pdf' || d.mine || me.isAdmin || roomInfo.mine));
 
   function selectItem(id) {
     if (selection) { scene.object3D.remove(selection.helper); selection = null; }
-    const rec = id && items.get(id);
+    const rec = id && (items.get(id) || props.get(id));
     if (!rec) return;
     const helper = new THREE.BoxHelper(rec.inner.object3D, 0x2f6fc4);
     helper.material.depthTest = false; helper.material.transparent = true; helper.material.opacity = 0.9; helper.material.toneMapped = false;
@@ -2566,7 +2592,7 @@
     scene.object3D.add(helper);
     selection = { id, helper };
   }
-  function refreshSelection() { if (selection) { const rec = items.get(selection.id); if (rec) selection.helper.setFromObject(rec.inner.object3D); else selectItem(null); } }
+  function refreshSelection() { if (selection) { const rec = items.get(selection.id) || props.get(selection.id); if (rec) selection.helper.setFromObject(rec.inner.object3D); else selectItem(null); } }
 
   function describeItem(d) {
     const kind = d.kind === 'pdf' ? 'PDF' : '3D model';
@@ -2787,6 +2813,7 @@
     return c.a === 'y' ? `${at.toFixed(2)} m above the base, of ${len.toFixed(1)} m` : `${at.toFixed(2)} m in from the edge, of ${len.toFixed(1)} m`;
   }
   function sendCut(id, cut, immediate) {
+    if (cut) cut = cutClamp(items.get(id), cut);
     adjustPatch(id, { cut }, immediate);
     syncSectionUI();
   }
@@ -2816,12 +2843,18 @@
   function syncSectionUI() {
     const rec = sectionId && items.get(sectionId);
     if (!rec) return;
-    if (scene.is('vr-mode')) { if (vrSectionText) setVrText(vrSectionText, (`${cutLabel(rec.data.cut)}\n${cutText(rec)}`)); return; }
+    if (scene.is('vr-mode')) {
+      if (vrSectionText) setVrText(vrSectionText, (`${cutLabel(rec.data.cut)}\n${cutText(rec)}`));
+      const sl = vrCutSlider, c = rec.data.cut;
+      if (sl) { sl.track.parentNode.setAttribute('visible', !!c); if (c && !sl.dragging) sl.set(c.t); }
+      return;
+    }
     if ($('#section').hidden) return;
     const c = rec.data.cut;
     $('#section').querySelectorAll('[data-cut]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.cut === 'off' ? !c : !!c && 'a-' + c.a === b.dataset.cut)));
     $('#cutCtl').hidden = !c;
     $('#cutVal').textContent = cutText(rec);
+    if (c) { const k = cutKeep(rec, c); $('#cutPos').min = c.f ? 0 : k; $('#cutPos').max = c.f ? 1 - k : 1; }
     if (c && document.activeElement !== $('#cutPos')) $('#cutPos').value = c.t;
   }
   function openSection(id) {
@@ -2838,7 +2871,7 @@
   function closeSection() {
     flushAdjust();
     sectionId = null;
-    vrSectionText = null;
+    vrSectionText = null; vrCutSlider = null;
     if (!adjustId) selectItem(null);
     closeVrPanel();
   }
@@ -3381,6 +3414,9 @@
       const portal = el('button', { class: 'btn', type: 'button' }, actions);
       portal.textContent = 'Add room shortcut';
       portal.onclick = showShortcut;
+      const site = el('button', { class: 'btn', type: 'button' }, actions);
+      site.textContent = 'Site objects (cranes, trailers...)';
+      site.onclick = openSiteKit;
     });
   }
 
@@ -3415,7 +3451,9 @@
         <h4>Camera</h4><p>Tap <b>Camera</b> in the bottom bar to share your webcam. Your picture appears on a small screen above your avatar for everyone in the room, and a preview shows top left. Tap it again to stop. It is off when you join.</p>
         <h4>Talk</h4><p>Use the mic button (or A / X on a Quest controller). Voices are louder when people stand closer. A green ring shows who is talking.</p>
         <h4>Booth forms</h4><p>Each booth can link to a Google Form or a Microsoft Form, for example a feedback or peer review form. Press <b>+ Form link</b> on the post at the left of the booth entrance and paste the form's share link (Google Forms: Send, then the link tab; Microsoft Forms: Collect responses, then Copy link). Visitors press the green sign to open the form in a new tab; in a headset this leaves VR. The room creator can put one link on every booth. To know which booth each answer is about, make a pre-filled link (both Google Forms and Microsoft Forms can) with <b>{booth}</b> as the answer to a text question: it is replaced with the booth number.</p>
-        <h4>Fly</h4><p>Press <b>Fly</b> to float freely: you move in the direction you look, including up and down. Computer: WASD, Space to rise, Shift to sink, F to toggle. Phone: the left stick flies where you look, hold the arrow buttons to rise or sink. Headset: left stick flies where you look, right stick up / down rises and sinks, B or Y toggles. Cardboard: turn Fly on before entering VR, then aim at the sky and press the button. On a computer or in VR, click or aim at the floor to land; turning Fly off always brings you down.</p>
+        <h4>Fly</h4><p>Press <b>Fly</b> to float freely: you move in the direction you look, including up and down. Computer: WASD, Space to rise, Shift to sink, F to toggle. Phone: the left stick flies where you look, hold the arrow buttons to rise or sink. Headset: left stick flies where you look, right stick up / down rises and sinks, B toggles. Cardboard: turn Fly on before entering VR, then aim at the sky and press the button. On a computer or in VR, click or aim at the floor to land; turning Fly off always brings you down.</p>
+        <h4>Site objects</h4><p>Try out a site layout on a model with miniature tower cranes, mobile cranes, site office trailers, dump trucks, fences, gates, an entrance sign and traffic cones. In a Quest headset press <b>Y</b> (left controller) for the list; on a computer or phone open <b>Objects &gt; Site objects</b>. Pick one, then point at the model and pull the trigger (or click): it stands on that spot, facing you, at real size for the model's scale, and moves and scales with the model. Keep pulling to place more; press Y (or Esc) when done. Click a placed object to move, turn, resize or remove it.</p>
+        <h4>Grabbing in VR</h4><p>Point at a model or site object and squeeze the grip: it follows your hand and turns every way your hand turns. That hand's thumbstick pushes it away or pulls it closer (up / down) and spins it (left / right). Squeeze both grips to scale it and turn it with both hands. <b>Stand upright</b> in its menu takes away any tilt; <b>Reset position</b> puts a model back on its booth stand.</p>
         <h4>Room shortcuts</h4><p>In <b>Objects</b>, choose <b>Add room shortcut</b> to create a new room (or link an existing one). A doorway appears in front of you. Go through it by tapping, clicking, or pointing at it. You stay in VR when you switch rooms.</p>
         <h4>VR</h4><p>Press the VR button at the bottom right. In Cardboard, aim the ring in the middle of your view and press the Cardboard button: on the floor to walk there, on a surface to leave a note, or on a button or doorway to use it. Turn by turning your head.</p>`;
     });
@@ -3784,6 +3822,7 @@
       ['Move, rotate or resize', () => { closeItemMenu(); openAdjust(id); }]
     ];
     if (d.kind === 'model') rows.push([d.cut ? 'Section cut (on)' : 'Section cut', () => { closeItemMenu(); openSection(id); }]);
+    if (d.rx || d.rz) rows.push(['Stand upright', () => { closeItemMenu(); adjustPatch(id, { rx: 0, rz: 0 }, true); }]);
     if (d.booth) rows.push(['Reset position', () => { closeItemMenu(); resetToSlot(id); toast('Back in its booth spot.'); }]);
     rows.push([manage ? (d.kind === 'pdf' ? 'Remove PDF' : 'Remove model') : 'Remove (uploader only)',
       (() => {
@@ -3851,17 +3890,21 @@
     const rec = items.get(id);
     if (!rec) return;
     const W = 0.78;
-    const root = vrPanelBase(W, 0.5, `Section cut: ${itemTitle(rec.data)}`, 'Everyone in the room sees the cut', true);
+    const root = vrPanelBase(W, 0.62, `Section cut: ${itemTitle(rec.data)}`, 'Hold the trigger on the bar and slide to move the cut', true);
     const b = (label, x, y, w, act, opts) => vrButton(root, label, x, y, w, 0.07, () => sectionAction(act), Object.assign({ charSize: 0.024 }, opts || {}));
-    b('Off', -0.29, 0.11, 0.14, 'off');
-    b('Horizontal', -0.12, 0.11, 0.18, 'a-y');
-    b('Side to side', 0.07, 0.11, 0.18, 'a-x');
-    b('Front to back', 0.26, 0.11, 0.18, 'a-z');
-    vrSectionText = vrText(root, '', -W / 2 + 0.04, 0.025, { w: 0.7, size: 0.022 });
-    b('Lower / back', -0.22, -0.07, 0.26, 'c-');
-    b('Higher / forward', 0.07, -0.07, 0.3, 'c+');
-    b('Flip side', 0.29, -0.07, 0.14, 'flip');
-    vrButton(root, 'Done', 0, -0.17, 0.3, 0.07, () => closeSection(), { color: '#2f6fc4', hover: '#4d8fe0', charSize: 0.03 });
+    b('Off', -0.29, 0.13, 0.14, 'off');
+    b('Horizontal', -0.12, 0.13, 0.18, 'a-y');
+    b('Side to side', 0.07, 0.13, 0.18, 'a-x');
+    b('Front to back', 0.26, 0.13, 0.18, 'a-z');
+    vrSectionText = vrText(root, '', -W / 2 + 0.04, 0.05, { w: 0.7, size: 0.022 });
+    const c0 = rec.data.cut;
+    vrCutSlider = vrSlider(root, { x: 0, y: -0.04, w: W - 0.12, min: 0, max: 1, step: 0.001, value: c0 ? c0.t : 0.5,
+      onInput: (v) => { const c = rec.data.cut; if (c) sendCut(id, { ...c, t: +v.toFixed(4) }); },
+      onCommit: () => { flushAdjust(); syncSectionUI(); } });
+    b('-', -0.22, -0.125, 0.1, 'c-');
+    b('+', -0.1, -0.125, 0.1, 'c+');
+    b('Flip the side removed', 0.17, -0.125, 0.34, 'flip');
+    vrButton(root, 'Done', 0, -0.225, 0.3, 0.07, () => closeSection(), { color: '#2f6fc4', hover: '#4d8fe0', charSize: 0.03 });
     syncSectionUI();
     refreshPointersSoon();
   }
@@ -3958,19 +4001,21 @@
     setVrText(a.rotVal, `${Math.round(d.ry || 0) % 360}°`);
   }
 
-  // ---------------- grabbing models in VR ----------------
-  // Point the laser at a model and squeeze the grip to hold it. One hand: the model follows the
-  // controller and turns with it (it stays upright), and that hand's thumbstick pushes it away or
-  // pulls it closer (up / down) and spins it (left / right). Squeeze the other grip on the same
-  // model to use both hands: pull them apart or together to scale it, turn them to rotate it.
+  // ---------------- grabbing in VR ----------------
+  // Point the laser at a model or a site object and squeeze the grip to hold it. One hand: it
+  // follows the controller and turns every way the controller turns, and that hand's thumbstick
+  // pushes it away or pulls it closer (up / down) and spins it around its own vertical (left /
+  // right). Squeeze the other grip on the same thing to use both hands: pull them apart or together
+  // to scale it, and turn the line between your hands to rotate it. "Stand upright" (in its menu)
+  // and "Reset position" take the tilt away again.
   // Walking with a hand's thumbstick pauses while that hand holds something.
   window.VSN_GRAB = { left: false, right: false };
   const grabHands = { left: $('#leftHand'), right: $('#rightHand') };
   const grabStick = { left: { x: 0, y: 0 }, right: { x: 0, y: 0 } };
-  let grabbing = null; // { id, hands: [side...], snap }
+  let grabbing = null; // { kind: 'item' | 'prop', id, hands: [side...], snap }
   const Y_AXIS = new THREE.Vector3(0, 1, 0);
   const handPos = (side) => grabHands[side].object3D.getWorldPosition(new THREE.Vector3());
-  const handYaw = (side) => new THREE.Euler().setFromQuaternion(grabHands[side].object3D.getWorldQuaternion(new THREE.Quaternion()), 'YXZ').y;
+  const handQuat = (side) => grabHands[side].object3D.getWorldQuaternion(new THREE.Quaternion());
   function pulse(side, strength, ms) {
     try {
       const tc = grabHands[side].components['tracked-controls'];
@@ -3979,47 +4024,55 @@
       if (act && act.pulse) act.pulse(strength, ms);
     } catch (e) { /* no haptics */ }
   }
-  // The model the laser of this hand is pointing at (the first thing it hits must be the model).
-  // anyHit: for the second hand, the model may be anywhere along its laser (past a wall edge, say).
-  function modelUnderLaser(side, anyHit) {
+  // What a hit belongs to: a site object first (they sit on models), then a model.
+  function ownerOfHit(obj) {
+    for (const pr of props.values()) if (isInside(obj, pr.el.object3D)) return { kind: 'prop', id: pr.data.id };
+    for (const rec of items.values()) if (rec.data.kind === 'model' && rec.content && isInside(obj, rec.content.object3D)) return { kind: 'item', id: rec.data.id };
+    return null;
+  }
+  // The thing this hand's laser points at (the first thing it hits must be it).
+  // anyHit: for the second hand, it may be anywhere along the laser (past a wall edge, say).
+  function grabbableUnderLaser(side, anyHit) {
     const rc = grabHands[side].components.raycaster;
     const hits = (rc && rc.intersections) || [];
     for (const hit of anyHit ? hits.slice(0, 6) : hits.slice(0, 1)) {
-      for (const rec of items.values()) {
-        if (rec.data.kind === 'model' && rec.content && isInside(hit.object, rec.content.object3D)) return rec;
-      }
+      const o = ownerOfHit(hit.object);
+      if (o) return o;
     }
     return null;
   }
+  const grabRec = (g) => (g.kind === 'prop' ? props.get(g.id) : items.get(g.id));
+  const grabObj = (g, rec) => (g.kind === 'prop' ? rec.el.object3D : rec.root.object3D);
   function grabSnapshot() {
-    const rec = items.get(grabbing.id);
+    const rec = grabRec(grabbing);
     if (!rec) return;
-    const d = rec.data;
-    const s = { p: new THREE.Vector3().fromArray(d.p), yaw: THREE.MathUtils.degToRad(d.ry || 0), sc: d.s || 1, push: 1, spin: 0 };
+    const o = grabObj(grabbing, rec);
+    o.updateMatrixWorld(true);
+    const s = { P: o.getWorldPosition(new THREE.Vector3()), Q: o.getWorldQuaternion(new THREE.Quaternion()), sc: rec.data.s || 1, push: 1, spin: 0 };
     if (grabbing.hands.length === 1) {
       const side = grabbing.hands[0];
-      s.h = handPos(side); s.hy = handYaw(side);
+      s.h = handPos(side); s.hq = handQuat(side);
     } else {
       const a = handPos('left'), b = handPos('right');
       s.mid = a.clone().add(b).multiplyScalar(0.5);
-      s.dist = Math.max(0.05, a.distanceTo(b));
-      s.ang = Math.atan2(b.x - a.x, b.z - a.z);
+      s.v = b.clone().sub(a);
+      s.dist = Math.max(0.05, s.v.length());
     }
     grabbing.snap = s;
   }
   function grabStart(side) {
-    if (!scene.is('vr-mode')) return;
+    if (!scene.is('vr-mode') || placing) return;
     if (grabbing) {
       if (grabbing.hands.includes(side)) return;
-      const rec = modelUnderLaser(side, true);
-      if (!rec || rec.data.id !== grabbing.id) return; // the other hand must point at the same model
+      const t = grabbableUnderLaser(side, true);
+      if (!t || t.id !== grabbing.id) return; // the other hand must point at the same thing
       grabbing.hands.push(side);
     } else {
-      const rec = modelUnderLaser(side);
-      if (!rec) return;
+      const t = grabbableUnderLaser(side);
+      if (!t) return;
       closeItemMenu(); closeVrPanel();
-      grabbing = { id: rec.data.id, hands: [side] };
-      selectItem(rec.data.id);
+      grabbing = { kind: t.kind, id: t.id, hands: [side] };
+      selectItem(t.id);
     }
     window.VSN_GRAB[side] = true;
     grabStick[side].x = grabStick[side].y = 0;
@@ -4034,7 +4087,7 @@
     grabbing.hands = grabbing.hands.filter((h) => h !== side);
     pulse(side, 0.25, 20);
     if (grabbing.hands.length) { grabSnapshot(); return; }
-    flushAdjust();
+    if (grabbing.kind === 'prop') flushProp(); else flushAdjust();
     const id = grabbing.id;
     grabbing = null;
     if (adjustId !== id && menuItemId !== id) selectItem(null);
@@ -4046,44 +4099,332 @@
     h.addEventListener('thumbstickmoved', (e) => { grabStick[side].x = e.detail.x || 0; grabStick[side].y = e.detail.y || 0; });
   });
   scene.addEventListener('exit-vr', () => { if (grabbing) [...grabbing.hands].forEach(grabEnd); });
+  // Put a held thing where its world position, rotation and scale say, in its parent's terms.
+  const R2D = THREE.MathUtils.radToDeg;
+  function grabApply(g, rec, P, Q, sc) {
+    const o = grabObj(g, rec), parent = o.parent;
+    parent.updateMatrixWorld(true);
+    const lp = parent.worldToLocal(P.clone());
+    const lq = parent.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(Q);
+    const r3 = (v) => +v.toFixed(3);
+    if (g.kind === 'prop') { propPatch(g.id, { p: lp.toArray().map((v) => +v.toFixed(4)), q: lq.toArray().map((v) => +v.toFixed(5)), s: +sc.toPrecision(5) }); return; }
+    const e = new THREE.Euler().setFromQuaternion(lq, 'YXZ');
+    const tilt = (v) => { const d = +R2D(v).toFixed(1); return Math.abs(d) < 0.5 ? 0 : d; };
+    adjustPatch(g.id, { p: lp.toArray().map(r3), ry: +(((R2D(e.y) % 360) + 360) % 360).toFixed(1), rx: tilt(e.x), rz: tilt(e.z), s: +sc.toPrecision(5) });
+  }
   let grabSent = 0;
   AFRAME.registerComponent('vsn-grab', {
     tick(t, dt) {
+      if (placing) placeTick();
       if (!grabbing) return;
-      const rec = items.get(grabbing.id);
+      const rec = grabRec(grabbing);
       if (!rec) { grabbing = null; window.VSN_GRAB.left = window.VSN_GRAB.right = false; return; }
       const s = grabbing.snap, sec = Math.min(0.1, (dt || 16) / 1000);
-      const r = SCALE_RANGE.model;
-      let p, yaw, sc = s.sc;
+      const lim = grabbing.kind === 'prop' ? [0.05, 20] : [10 ** SCALE_RANGE.model[0], 10 ** SCALE_RANGE.model[1]];
+      let P, Q, sc = s.sc;
       if (grabbing.hands.length === 1) {
         const side = grabbing.hands[0], st = grabStick[side];
-        // thumbstick: up pushes away, down pulls closer; left / right spins
+        // thumbstick: up pushes away, down pulls closer; left / right spins it around its own up
         if (Math.abs(st.y) > 0.2) s.push = clamp(s.push * Math.exp(-st.y * 1.6 * sec), 0.05, 20);
         if (Math.abs(st.x) > 0.2) s.spin -= st.x * 1.8 * sec;
-        const h = handPos(side), dy = handYaw(side) - s.hy;
-        const off = s.p.clone().sub(s.h).multiplyScalar(s.push).applyAxisAngle(Y_AXIS, dy);
-        p = h.add(off);
-        yaw = s.yaw + dy + s.spin;
+        const dq = handQuat(side).multiply(s.hq.clone().invert()); // how the hand has turned since the grab
+        P = handPos(side).add(s.P.clone().sub(s.h).multiplyScalar(s.push).applyQuaternion(dq));
+        Q = dq.multiply(s.Q);
+        if (s.spin) Q.multiply(new THREE.Quaternion().setFromAxisAngle(Y_AXIS, s.spin));
       } else {
         const a = handPos('left'), b = handPos('right');
-        const mid = a.clone().add(b).multiplyScalar(0.5);
-        const ratio = Math.max(0.05, a.distanceTo(b)) / s.dist;
-        sc = clamp(s.sc * ratio, 10 ** r[0], 10 ** r[1]);
-        const k = sc / s.sc, da = Math.atan2(b.x - a.x, b.z - a.z) - s.ang;
-        p = mid.add(s.p.clone().sub(s.mid).multiplyScalar(k).applyAxisAngle(Y_AXIS, da));
-        yaw = s.yaw + da;
+        const mid = a.clone().add(b).multiplyScalar(0.5), v = b.clone().sub(a);
+        sc = clamp(s.sc * Math.max(0.05, v.length()) / s.dist, lim[0], lim[1]);
+        const k = sc / s.sc;
+        const dq = new THREE.Quaternion().setFromUnitVectors(s.v.clone().normalize(), v.normalize());
+        P = mid.add(s.P.clone().sub(s.mid).multiplyScalar(k).applyQuaternion(dq));
+        Q = dq.multiply(s.Q);
       }
-      const deg = ((THREE.MathUtils.radToDeg(yaw) % 360) + 360) % 360;
-      const patch = { p: p.toArray().map((v) => +v.toFixed(3)), ry: +deg.toFixed(1), s: +sc.toPrecision(5) };
-      // show it every frame; adjustPatch sends at most every 90 ms
-      if (t - grabSent > 30) { grabSent = t; adjustPatch(grabbing.id, patch); }
+      // show it every frame; the patches go out at most every 90 ms
+      if (t - grabSent > 30) { grabSent = t; grabApply(grabbing, rec, P, Q, sc); }
     }
   });
   scene.setAttribute('vsn-grab', '');
 
+  // ---------------- site objects ----------------
+  // Miniature tower cranes, trailers, trucks, fences and so on (props.js) that anyone can place on
+  // a model to try out a site layout. Placed on a model they belong to it: they are real size in
+  // the model's own space, so they take on its scale and move, turn and scale with it.
+  // Quest: Y opens the list. Screens: Objects > Site objects.
+  const props = new Map(); // id -> { data, el, inner }
+  const PROP_NAME = Object.fromEntries(VSNProps.TYPES.map((x) => [x.t, x.name]));
+  function propParent(d) {
+    if (!d.on) return $('#items');
+    const rec = items.get(d.on);
+    return rec ? rec.inner : null;
+  }
+  function addProp(d) {
+    if (props.has(d.id)) { updateProp(d); return; }
+    const parent = propParent(d);
+    if (!parent) return; // its model is gone
+    const e = el('a-entity', { class: 'clickable site-prop' }, parent);
+    const g = VSNProps.build(d.t);
+    if (!g) return;
+    e.setObject3D('mesh', g);
+    const rec = { data: { ...d }, el: e, inner: e };
+    props.set(d.id, rec);
+    applyPropTransform(rec);
+    e.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (fromDrag(ev) || !joined || placing) return;
+      openPropMenu(d.id);
+    });
+    refreshPointersSoon();
+  }
+  function applyPropTransform(rec) {
+    const o = rec.el.object3D, d = rec.data;
+    o.position.fromArray(d.p);
+    o.quaternion.fromArray(d.q || [0, 0, 0, 1]);
+    o.scale.setScalar(d.s || 1);
+    if (window.VSNLook) VSNLook.refreshShadows();
+  }
+  function updateProp(patch) {
+    const rec = props.get(patch.id);
+    if (!rec) return;
+    if (patch.on !== undefined && (patch.on || null) !== (rec.data.on || null)) { // moved onto another model
+      const d = { ...rec.data, ...patch };
+      removeProp(patch.id); addProp(d);
+      if (selection && selection.id === patch.id) selectItem(patch.id);
+      return;
+    }
+    Object.assign(rec.data, patch);
+    applyPropTransform(rec);
+    if (selection && selection.id === patch.id) refreshSelection();
+  }
+  function removeProp(id) {
+    const rec = props.get(id);
+    if (!rec) return;
+    if (rec.el.parentNode) rec.el.parentNode.removeChild(rec.el);
+    props.delete(id);
+    if (propMenuId === id) closePropMenu();
+    if (selection && selection.id === id) selectItem(null);
+    if (window.VSNLook) VSNLook.refreshShadows();
+  }
+  // Changes are shown at once and sent to everyone at most every 90 ms, like moving a model.
+  let propTimer = null, propPending = null;
+  function propPatch(id, patch, immediate) {
+    updateProp({ id, ...patch });
+    if (propPending && propPending.id !== id) flushProp();
+    propPending = Object.assign(propPending || { id }, patch);
+    if (immediate) { clearTimeout(propTimer); propTimer = null; flushProp(); return; }
+    if (!propTimer) propTimer = setTimeout(() => { propTimer = null; flushProp(); }, 90);
+  }
+  function flushProp() { if (propPending) { send({ type: 'prop-update', ...propPending }); propPending = null; } }
+
+  // -- placing: a see-through copy follows the laser (or the mouse); pull the trigger (click) to
+  // put one down. Stays on for the next one until Y (Quest) or Esc, so fences and cones go quickly.
+  let placing = null; // { t, moveId, ghost, last }
+  function startPlacing(t, moveId) {
+    stopPlacing(true);
+    closeItemMenu(); closePropMenu(); closeVrPanel();
+    if ($('#panel') && !$('#panel').hidden) closeSheet('#panel');
+    const ghost = VSNProps.ghost(t);
+    ghost.visible = false;
+    scene.object3D.add(ghost);
+    placing = { t, moveId: moveId || null, ghost, last: null };
+    const name = PROP_NAME[t].toLowerCase();
+    const vr = scene.is('vr-mode');
+    toast(moveId ? (vr ? `Point where the ${name} should go and pull the trigger.` : `Click where the ${name} should go. Esc to cancel.`)
+      : (vr ? `Point at a model and pull the trigger to place the ${name}. Press Y when you are done.` : `Click on a model to place the ${name}. Click again for another, Esc when you are done.`), 5000);
+  }
+  function stopPlacing(quiet) {
+    if (!placing) return;
+    scene.object3D.remove(placing.ghost);
+    placing.ghost.traverse((o) => { if (o.isMesh) o.material.dispose(); });
+    placing = null;
+    if (!quiet) toast('Done placing site objects.');
+  }
+  // Where a hit would put the object: on the model it hit (in the model's own space, standing
+  // upright on it and facing you), or on the floor at the scale of the nearest model.
+  function placeFromHits(hits) {
+    const cam = scene.camera.getWorldPosition(new THREE.Vector3());
+    for (const hit of hits || []) {
+      if (!hit || !hit.object || isInside(hit.object, $('#vrLayer').object3D) || isInside(hit.object, $('#avatars').object3D)) continue;
+      if (placing.moveId && props.has(placing.moveId) && isInside(hit.object, props.get(placing.moveId).el.object3D)) continue;
+      const own = ownerOfHit(hit.object);
+      let model = null;
+      if (own && own.kind === 'item') model = items.get(own.id);
+      else if (own && own.kind === 'prop') { const pr = props.get(own.id); model = pr && pr.data.on ? items.get(pr.data.on) : null; }
+      const moving = placing.moveId && props.get(placing.moveId);
+      if (model) {
+        const inner = model.inner.object3D;
+        inner.updateMatrixWorld(true);
+        const lp = inner.worldToLocal(hit.point.clone()), lc = inner.worldToLocal(cam.clone());
+        const q = new THREE.Quaternion().setFromAxisAngle(Y_AXIS, Math.atan2(lc.x - lp.x, lc.z - lp.z));
+        const sc = moving && moving.data.on ? moving.data.s || 1 : 1;
+        const m = inner.matrixWorld.clone().multiply(new THREE.Matrix4().compose(lp, q, new THREE.Vector3(sc, sc, sc)));
+        return { on: model.data.id, p: lp, q, s: sc, m };
+      }
+      const P = hit.point.clone();
+      const q = new THREE.Quaternion().setFromAxisAngle(Y_AXIS, Math.atan2(cam.x - P.x, cam.z - P.z));
+      let sc = moving && !moving.data.on ? moving.data.s || 0.02 : 0.02, best = 15;
+      if (!moving || moving.data.on) for (const r of items.values()) { // the scale of the nearest model
+        if (r.data.kind !== 'model') continue;
+        const dd = r.root.object3D.getWorldPosition(new THREE.Vector3()).distanceTo(P);
+        if (dd < best) { best = dd; sc = r.data.s || 1; }
+      }
+      return { on: null, p: P, q, s: sc, m: new THREE.Matrix4().compose(P, q, new THREE.Vector3(sc, sc, sc)) };
+    }
+    return null;
+  }
+  let placeHand = 'right';
+  function placeRays() {
+    if (scene.is('vr-mode') && !gazeMode) return [grabHands[placeHand], grabHands[placeHand === 'right' ? 'left' : 'right']];
+    if (scene.is('vr-mode')) return [$('#gaze')];
+    return [scene];
+  }
+  function placeTick() {
+    let pl = null;
+    for (const r of placeRays()) {
+      const rc = r && r.components && r.components.raycaster;
+      if (rc && rc.data.enabled !== false && rc.intersections && rc.intersections.length) { pl = placeFromHits(rc.intersections); if (pl) break; }
+    }
+    placing.last = pl;
+    placing.ghost.visible = !!pl;
+    if (pl) pl.m.decompose(placing.ghost.position, placing.ghost.quaternion, placing.ghost.scale);
+  }
+  ['left', 'right'].forEach((side) => grabHands[side].addEventListener('triggerdown', () => { if (placing) placeHand = side; }));
+  // While placing, a click (trigger) puts the object down instead of doing what it normally does.
+  scene.addEventListener('click', (e) => {
+    if (!placing || !e.detail || !e.detail.cursorEl) return;
+    if (isInside(e.target.object3D, $('#vrLayer').object3D)) return; // the floating panels still work
+    e.stopPropagation();
+    if (fromDrag(e)) return;
+    const rc = e.detail.cursorEl.components && e.detail.cursorEl.components.raycaster;
+    const pl = placeFromHits([e.detail.intersection].concat((rc && rc.intersections) || [])); // what was clicked, then what lies behind it
+    if (!pl) return;
+    const msg = { p: pl.p.toArray().map((v) => +v.toFixed(4)), q: pl.q.toArray().map((v) => +v.toFixed(5)), s: +pl.s.toPrecision(5), on: pl.on };
+    if (placing.moveId) {
+      const id = placing.moveId;
+      stopPlacing(true);
+      propPatch(id, msg, true);
+      return;
+    }
+    send({ type: 'prop-add', t: placing.t, ...msg });
+    const side = e.detail.cursorEl === grabHands.left ? 'left' : 'right';
+    if (scene.is('vr-mode')) pulse(side, 0.3, 25);
+  }, true);
+  window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && placing) stopPlacing(); });
+  scene.addEventListener('exit-vr', () => stopPlacing(true));
+
+  // -- the list of site objects
+  function openSiteKit() {
+    if (scene.is('vr-mode')) return openVrSiteKit();
+    openPanel('site', 'Site objects', (body) => {
+      el('p', { class: 'fine' }, body).textContent = 'Pick one, then click on a model to place it: it stands on the spot you click, facing you, at real size for the model\'s scale. Click again to place another, Esc when you are done. In a Quest headset, press Y to open this list.';
+      const ul = el('ul', { class: 'objs' }, body);
+      for (const x of VSNProps.TYPES) {
+        const li = el('li', {}, ul);
+        const head = el('div', { class: 'head' }, li);
+        el('b', {}, head).textContent = x.name;
+        el('div', { class: 'meta' }, li).textContent = x.note;
+        const tools = el('div', { class: 'tools' }, li);
+        const b = el('button', { type: 'button' }, tools); b.textContent = 'Place';
+        b.onclick = () => startPlacing(x.t);
+      }
+      const n = props.size;
+      if (n) el('p', { class: 'fine' }, body).textContent = `${n} site object${n === 1 ? '' : 's'} in this room. Click one to move, turn, resize or remove it.`;
+    });
+  }
+  let siteKitOpen = false;
+  function openVrSiteKit() {
+    const T = VSNProps.TYPES, W = 0.72, STEP = 0.085, rows = Math.ceil(T.length / 2);
+    const H = 0.2 + rows * STEP + 0.12;
+    const root = vrPanelBase(W, H, 'Site objects', 'Pick one, point at a model, pull the trigger. Y when done.', false);
+    siteKitOpen = true;
+    T.forEach((x, i) => {
+      const col = i % 2, row = Math.floor(i / 2);
+      vrButton(root, x.name, col ? W / 4 - 0.005 : -W / 4 + 0.005, H / 2 - 0.2 - row * STEP - STEP / 2 + 0.03, W / 2 - 0.05, 0.072, () => { siteKitOpen = false; startPlacing(x.t); }, { charSize: 0.024 });
+    });
+    vrButton(root, 'Close', 0, -H / 2 + 0.065, 0.3, 0.07, () => { siteKitOpen = false; closeVrPanel(); }, { color: '#2f6fc4', hover: '#4d8fe0', charSize: 0.028 });
+    refreshPointersSoon();
+  }
+  // Y on the left controller: open the list, or finish placing. (The Quest's own menu button is
+  // kept by the headset for its system menu and never reaches web pages.)
+  grabHands.left.addEventListener('ybuttondown', () => {
+    if (!scene.is('vr-mode') || !joined) return;
+    if (placing) { stopPlacing(); return; }
+    if (siteKitOpen && vrPanel) { siteKitOpen = false; closeVrPanel(); return; }
+    closeItemMenu(); closePropMenu();
+    openVrSiteKit();
+  });
+
+  // -- the menu of one placed object
+  let propMenuId = null;
+  const yawOnly = (q) => { const e = new THREE.Euler().setFromQuaternion(new THREE.Quaternion().fromArray(q), 'YXZ'); return new THREE.Quaternion().setFromEuler(new THREE.Euler(0, e.y, 0, 'YXZ')); };
+  function isTilted(d) { const q = new THREE.Quaternion().fromArray(d.q || [0, 0, 0, 1]); return q.angleTo(yawOnly(d.q || [0, 0, 0, 1])) > 0.01; }
+  function propAction(id, act) {
+    const rec = props.get(id);
+    if (!rec) return;
+    const d = rec.data, q = new THREE.Quaternion().fromArray(d.q || [0, 0, 0, 1]);
+    if (act === 'turn') propPatch(id, { q: q.multiply(new THREE.Quaternion().setFromAxisAngle(Y_AXIS, Math.PI / 4)).toArray().map((v) => +v.toFixed(5)) }, true);
+    else if (act === 'upright') propPatch(id, { q: yawOnly(d.q || [0, 0, 0, 1]).toArray().map((v) => +v.toFixed(5)) }, true);
+    else if (act === 'bigger' || act === 'smaller') propPatch(id, { s: +clamp((d.s || 1) * (act === 'bigger' ? 1.25 : 0.8), 0.0005, 1000).toPrecision(5) }, true);
+    else if (act === 'move') startPlacing(d.t, id);
+    else if (act === 'another') startPlacing(d.t);
+    else if (act === 'remove') { closePropMenu(); send({ type: 'prop-delete', id }); }
+  }
+  function propInfo(d) {
+    const m = d.on && items.get(d.on);
+    const s = (m ? (m.data.s || 1) : 1) * (d.s || 1);
+    const ratio = s < 1 ? `1:${+(1 / s).toPrecision(3)}` : `${+s.toPrecision(3)}x`;
+    return `${m ? `On "${itemTitle(m.data)}"` : 'On the floor'} · ${Math.abs((d.s || 1) - 1) < 1e-3 && m ? 'real size for the model, ' : ''}${ratio} · placed by ${d.author || 'someone'}`;
+  }
+  function openPropMenu(id) {
+    const rec = props.get(id);
+    if (!rec) return;
+    closeItemMenu(); if (adjustId) closeAdjust();
+    selectItem(id);
+    const d = rec.data, name = PROP_NAME[d.t];
+    if (scene.is('vr-mode')) {
+      const rows = [['Move it (point, then trigger)', 'move'], ['Turn 45°', 'turn'], ['Bigger', 'bigger'], ['Smaller', 'smaller']];
+      if (isTilted(d)) rows.push(['Stand upright', 'upright']);
+      rows.push(['Place another', 'another']);
+      const W = 0.6, STEP = 0.085, H = 0.2 + (rows.length + 2) * STEP + 0.03;
+      const root = vrPanelBase(W, H, name, 'Squeeze the grip on it to grab it', true);
+      const y0 = H / 2 - 0.2 - STEP / 2 + 0.02;
+      rows.forEach(([label, act], i) => vrButton(root, label, 0, y0 - i * STEP, W - 0.08, 0.072, () => propAction(id, act), { charSize: 0.024 }));
+      let armed = false;
+      vrButton(root, 'Remove', 0, y0 - rows.length * STEP, W - 0.08, 0.072, (b) => {
+        if (!armed) { armed = true; setBtnLabel(b, 'Press again to remove'); setTimeout(() => { armed = false; if (b.parentNode) setBtnLabel(b, 'Remove'); }, 4000); return; }
+        propAction(id, 'remove');
+      }, { color: '#5b3439', hover: '#b4373f', charSize: 0.024 });
+      vrButton(root, 'Close', 0, y0 - (rows.length + 1) * STEP, W - 0.08, 0.072, () => closePropMenu(), { charSize: 0.024 });
+      propMenuId = id;
+      refreshPointersSoon();
+      return;
+    }
+    propMenuId = id;
+    openPanel('prop', name, (body) => {
+      const r = props.get(id);
+      if (!r) { el('p', { class: 'empty' }, body).textContent = 'It has been removed.'; return; }
+      el('p', { class: 'fine' }, body).textContent = propInfo(r.data);
+      const tools = el('div', { class: 'tools' }, el('div', { class: 'objs' }, body));
+      const tool = (label, act, cls) => { const b = el('button', { type: 'button', class: cls || '' }, tools); b.textContent = label; b.onclick = () => { if (act === 'remove' && !confirm(`Remove this ${name.toLowerCase()} for everyone?`)) return; propAction(id, act); if (act !== 'remove' && act !== 'move' && act !== 'another') refreshPanel('prop'); }; };
+      tool('Move it', 'move'); tool('Turn 45°', 'turn'); tool('Bigger', 'bigger'); tool('Smaller', 'smaller');
+      if (isTilted(r.data)) tool('Stand upright', 'upright');
+      tool('Place another', 'another'); tool('Remove', 'remove', 'danger');
+    });
+  }
+  function closePropMenu() {
+    if (propMenuId === null) return;
+    const id = propMenuId;
+    propMenuId = null;
+    if (scene.is('vr-mode')) closeVrPanel();
+    else if (!$('#panel').hidden && $('#panel').dataset.kind === 'prop') closeSheet('#panel');
+    if (selection && selection.id === id && !(grabbing && grabbing.id === id)) selectItem(null);
+  }
+
   function closeVrPanel() {
     if (vrPanel && vrPanel.parentNode) vrPanel.parentNode.removeChild(vrPanel);
     vrPanel = null;
+    siteKitOpen = false;
+    if (scene.is('vr-mode')) propMenuId = null;
     vrPageText = null;
   }
 
@@ -4107,7 +4448,7 @@
     let msg;
     if (!on) msg = 'Landing. Fly mode off.';
     else if (scene.is('vr-mode') && gazeMode) msg = 'Flying: aim up or ahead and press the button to fly there. Aim at the floor to land.';
-    else if (scene.is('vr-mode') || DEVICE === 'headset') msg = 'Flying: left stick moves where you look, right stick up/down rises and sinks. B or Y to land.';
+    else if (scene.is('vr-mode') || DEVICE === 'headset') msg = 'Flying: left stick moves where you look, right stick up/down rises and sinks. B to land.';
     else if (TOUCH_UI) msg = 'Flying: the left stick moves you where you look. Hold the arrows to rise or sink. Turn Fly off to land.';
     else msg = 'Flying: WASD moves where you look, Space rises, Shift sinks, click the floor to land. F toggles flying.';
     toast(msg, on ? 5000 : 1800);
@@ -4124,7 +4465,7 @@
   window.addEventListener('keydown', (e) => {
     if (e.code === 'KeyF' && joined && !e.repeat && !/^(INPUT|TEXTAREA)$/.test(e.target.tagName)) setFly(!flying);
   });
-  ['#leftHand', '#rightHand'].forEach((s) => ['bbuttondown', 'ybuttondown'].forEach((ev) => $(s).addEventListener(ev, () => setFly(!flying))));
+  $('#rightHand').addEventListener('bbuttondown', () => setFly(!flying)); // Y (left) opens the site objects
 
   // ---------------- dual sticks (phones and tablets, outside VR) ----------------
   // Left stick moves, right stick looks around; turning the phone (gyroscope) also looks around.
@@ -4323,5 +4664,5 @@
   }
   boot();
 
-  window.vsn = { me, peers, notes, items, boothLinks, booths: BOOTHS, send, get room() { return ROOM; } };
+  window.vsn = { me, peers, notes, items, props, boothLinks, booths: BOOTHS, send, get room() { return ROOM; } };
 })();

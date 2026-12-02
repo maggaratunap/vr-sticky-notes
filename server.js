@@ -20,6 +20,8 @@ const ADMIN_KEY = env.ADMIN_KEY || '';
 const MAX_NOTES_PER_ROOM = Number(env.MAX_NOTES_PER_ROOM) || 500;
 const MAX_USERS_PER_ROOM = Number(env.MAX_USERS_PER_ROOM) || 16;
 const MAX_ITEMS_PER_ROOM = Number(env.MAX_ITEMS_PER_ROOM) || 75;
+const PROP_TYPES = ['tower-crane', 'trailer', 'truck', 'mobile-crane', 'fence', 'gate', 'entrance', 'cones'];
+const MAX_PROPS_PER_ROOM = 400;
 const BOOTH_COUNT = 15; // each booth holds 1 model and 3 PDFs (the first on the back wall, then two stands)
 const SLOTS = { model: ['model'], pdf: ['wall', 'pdf1', 'pdf2'] };
 const MAX_ROOMS = Number(env.MAX_ROOMS) || 200;
@@ -162,12 +164,13 @@ const filesDir = (slug) => path.join(roomDir(slug), 'files');
 function getRoom(slug) {
   let room = rooms.get(slug);
   if (room) return room;
-  room = { slug, clients: new Map(), notes: new Map(), items: new Map(), links: new Map(), saveTimer: null };
+  room = { slug, clients: new Map(), notes: new Map(), items: new Map(), links: new Map(), props: new Map(), saveTimer: null };
   try {
     const st = JSON.parse(fs.readFileSync(path.join(roomDir(slug), 'state.json'), 'utf8'));
     for (const n of st.notes || []) room.notes.set(n.id, n);
     for (const it of st.items || []) room.items.set(it.id, it);
     for (const l of st.links || []) if (l && l.booth >= 1 && l.booth <= BOOTH_COUNT && l.url) room.links.set(l.booth, l);
+    for (const pr of st.props || []) if (pr && PROP_TYPES.includes(pr.t)) room.props.set(pr.id, pr);
   } catch (e) { /* new room */ }
   rooms.set(slug, room);
   return room;
@@ -179,7 +182,7 @@ function scheduleSave(room) {
     room.saveTimer = null;
     if (!registry.has(room.slug)) return;
     await fsp.mkdir(roomDir(room.slug), { recursive: true });
-    await writeJsonAtomic(path.join(roomDir(room.slug), 'state.json'), { notes: [...room.notes.values()], items: [...room.items.values()], links: [...room.links.values()] });
+    await writeJsonAtomic(path.join(roomDir(room.slug), 'state.json'), { notes: [...room.notes.values()], items: [...room.items.values()], links: [...room.links.values()], props: [...room.props.values()] });
   }, 400);
 }
 
@@ -344,6 +347,16 @@ function cleanCut(c) {
   if (!c || typeof c !== 'object' || !['x', 'y', 'z'].includes(c.a)) return null;
   const t = num(c.t, 1);
   return { a: c.a, t: t === null ? 0.5 : Math.min(1, Math.max(0, Math.round(t * 10000) / 10000)), f: c.f === true };
+}
+
+// Miniature site objects (tower crane, trailer, ...) that anyone can place, usually on a model.
+// on: the model they sit on (their position, rotation q and scale s are then in that model's own
+// space, so they move, turn and scale with it), or null for the hall floor.
+function cleanQuat(q) {
+  const v = vec(q, 4, 1.01);
+  if (!v) return null;
+  const n = Math.hypot(...v);
+  return n > 0.5 ? v.map((x) => Math.round((x / n) * 100000) / 100000) : null;
 }
 
 function roomBytes(room) {
@@ -753,6 +766,7 @@ wss.on('connection', (ws, req) => {
         peers: [...room.clients.values()].filter((c) => c !== ws).map(publicPeer),
         items: [...room.items.values()].map((it) => itemFor(key, slug, it)),
         links: [...room.links.values()].map((l) => linkFor(key, l)),
+        props: [...room.props.values()],
         heatRec: heatPublic(heatOf(room)), heat: ws.user.isAdmin ? heatState(heatOf(room)) : undefined,
         notes: [...room.notes.values()].map((n) => noteFor(key, ws.user.isAdmin, n))
       });
@@ -835,12 +849,14 @@ wss.on('connection', (ws, req) => {
         if (!it) return;
         const pp = vec(m.p, 3, 80); if (pp) it.p = pp;
         const ry = num(m.ry, 100000); if (ry !== null) it.ry = ((ry % 360) + 360) % 360;
+        // tilt from grabbing it freely in VR (degrees, applied after the turn ry)
+        for (const k of ['rx', 'rz']) { const a = num(m[k], 100000); if (a !== null) it[k] = Math.round((((a + 180) % 360 + 360) % 360 - 180) * 10) / 10; }
         const s = num(m.s, 1000); if (s !== null && s >= 0.0005) it.s = Math.round(s * 100000) / 100000;
         const pg = num(m.page, 10000); if (pg !== null && pg >= 1) it.page = Math.floor(pg);
         if (m.cut !== undefined && it.kind === 'model') it.cut = cleanCut(m.cut);
         if (m.anim !== undefined && it.kind === 'model') it.anim = cleanAnim(m.anim);
         scheduleSave(room);
-        broadcast(room, { type: 'item-update', item: { id: it.id, p: it.p, ry: it.ry, s: it.s, page: it.page, cut: it.cut || null, anim: it.anim || null, by: u.name } });
+        broadcast(room, { type: 'item-update', item: { id: it.id, p: it.p, ry: it.ry, rx: it.rx || 0, rz: it.rz || 0, s: it.s, page: it.page, cut: it.cut || null, anim: it.anim || null, by: u.name } });
         break;
       }
       // A Google or Microsoft Forms link on a booth sign. Anyone can add one to a booth that has none; changing
@@ -906,6 +922,36 @@ wss.on('connection', (ws, req) => {
         send(ws, { type: 'heat-wiped' });
         break;
       }
+      case 'prop-add': {
+        if (!PROP_TYPES.includes(m.t)) return;
+        if (room.props.size >= MAX_PROPS_PER_ROOM) return send(ws, { type: 'error', message: 'This room has reached its limit of site objects.' });
+        const on = typeof m.on === 'string' && room.items.has(m.on) && room.items.get(m.on).kind === 'model' ? m.on : null;
+        const pp = vec(m.p, 3, on ? 100000 : 80);
+        const q = cleanQuat(m.q) || [0, 0, 0, 1];
+        const sc = num(m.s, 1000);
+        if (!pp) return;
+        const pr = { id: newId(), t: m.t, on, p: pp, q, s: sc !== null && sc >= 0.0001 ? Math.round(sc * 100000) / 100000 : 1, author: u.name, ts: Date.now() };
+        room.props.set(pr.id, pr);
+        scheduleSave(room);
+        broadcast(room, { type: 'prop-add', prop: pr, by: u.id });
+        break;
+      }
+      case 'prop-update': {
+        const pr = room.props.get(m.id);
+        if (!pr) return;
+        const pp = vec(m.p, 3, pr.on ? 100000 : 80); if (pp) pr.p = pp;
+        const q = cleanQuat(m.q); if (q) pr.q = q;
+        const sc = num(m.s, 1000); if (sc !== null && sc >= 0.0001) pr.s = Math.round(sc * 100000) / 100000;
+        scheduleSave(room);
+        broadcast(room, { type: 'prop-update', prop: { id: pr.id, p: pr.p, q: pr.q, s: pr.s } });
+        break;
+      }
+      case 'prop-delete': {
+        if (!room.props.delete(m.id)) return;
+        scheduleSave(room);
+        broadcast(room, { type: 'prop-delete', id: m.id });
+        break;
+      }
       case 'portal-add': {
         const target = cleanSlug(m.target);
         if (!target || target === slug || !registry.has(target)) return send(ws, { type: 'error', message: 'That room does not exist.' });
@@ -923,6 +969,7 @@ wss.on('connection', (ws, req) => {
         if (!it || !canChangeItem(slug, it, u.key, u.isAdmin)) return send(ws, { type: 'error', message: 'Only the person who made this doorway, the room creator, or the admin can remove it.' });
         room.items.delete(it.id);
         for (const [nid, n] of room.notes) if (n.on === it.id) room.notes.delete(nid);
+        for (const [pid, pr] of room.props) if (pr.on === it.id) { room.props.delete(pid); broadcast(room, { type: 'prop-delete', id: pid }); }
         if (it.file) fsp.unlink(path.join(filesDir(slug), it.file)).catch(() => {});
         scheduleSave(room);
         broadcast(room, { type: 'item-delete', id: it.id });
