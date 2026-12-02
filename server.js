@@ -466,6 +466,20 @@ function serveFile(res, file, cache) {
   });
 }
 
+// The page itself is never kept by the browser (a tab brought back with Back or after a restart
+// would otherwise show an old page with the new scripts), and its own scripts are tagged with
+// this deploy, so a page and its scripts always come from the same version.
+const BUILD = (env.RENDER_GIT_COMMIT || '').slice(0, 10) || Date.now().toString(36);
+let pageHtml = null;
+function servePage(res) {
+  if (!pageHtml) {
+    pageHtml = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8')
+      .replace(/(src|href)="\/((?:app|props|components|visuals|avatar)\.js|style\.css)"/g, (m0, attr, f) => `${attr}="/${f}?v=${BUILD}"`);
+  }
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+  res.end(pageHtml);
+}
+
 function csvCell(v) {
   const s = String(v == null ? '' : v);
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
@@ -742,7 +756,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (m !== 'GET' && m !== 'HEAD') { res.writeHead(405); return res.end(); }
-    const file = path.normalize(path.join(PUBLIC_DIR, p === '/' ? 'index.html' : p));
+    if (p === '/' || p === '/index.html') return servePage(res);
+    const file = path.normalize(path.join(PUBLIC_DIR, p));
     if (!file.startsWith(PUBLIC_DIR + path.sep)) { res.writeHead(403); return res.end(); }
     // avatar models (about 1 MB) are kept by the browser for a day
     return serveFile(res, file, p.startsWith('/avatars/') ? 'public, max-age=86400' : undefined);

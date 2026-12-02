@@ -4029,6 +4029,7 @@
   const grabHands = { left: $('#leftHand'), right: $('#rightHand') };
   const grabStick = { left: { x: 0, y: 0 }, right: { x: 0, y: 0 } };
   let grabbing = null; // { kind: 'item' | 'prop', id, hands: [side...], snap }
+  let placing = null; // placing site objects: { t, moveId, ghost, last } (see below)
   const Y_AXIS = new THREE.Vector3(0, 1, 0);
   const handPos = (side) => grabHands[side].object3D.getWorldPosition(new THREE.Vector3());
   const handQuat = (side) => grabHands[side].object3D.getWorldQuaternion(new THREE.Quaternion());
@@ -4168,13 +4169,25 @@
   // the model's own space, so they take on its scale and move, turn and scale with it.
   // Quest: Y opens the list. Screens: Objects > Site objects.
   const props = new Map(); // id -> { data, el, inner }
-  const PROP_NAME = Object.fromEntries(VSNProps.TYPES.map((x) => [x.t, x.name]));
+  // props.js normally comes before this script; if a browser served an old copy of the page
+  // without it, fetch it now instead of stopping the whole app.
+  let propsReady = window.VSNProps ? Promise.resolve() : new Promise((resolve) => {
+    reportProblem('props-missing', { message: 'props.js was not on the page; loading it' });
+    const sc = document.createElement('script');
+    sc.src = '/props.js?v=' + Date.now();
+    sc.onload = resolve; sc.onerror = resolve;
+    document.head.appendChild(sc);
+  });
+  const PROP_NAME = {};
+  propsReady.then(() => { if (window.VSNProps) VSNProps.TYPES.forEach((x) => { PROP_NAME[x.t] = x.name; }); });
+  if (window.VSNProps) VSNProps.TYPES.forEach((x) => { PROP_NAME[x.t] = x.name; });
   function propParent(d) {
     if (!d.on) return $('#items');
     const rec = items.get(d.on);
     return rec ? rec.inner : null;
   }
   function addProp(d) {
+    if (!window.VSNProps) { propsReady.then(() => { if (window.VSNProps) addProp(d); }); return; }
     if (props.has(d.id)) { updateProp(d); return; }
     const parent = propParent(d);
     if (!parent) return; // its model is gone
@@ -4234,8 +4247,8 @@
 
   // -- placing: a see-through copy follows the laser (or the mouse); pull the trigger (click) to
   // put one down. Stays on for the next one until Y (Quest) or Esc, so fences and cones go quickly.
-  let placing = null; // { t, moveId, ghost, last }
   function startPlacing(t, moveId) {
+    if (!window.VSNProps) return toast('Site objects are still loading. Try again in a moment.');
     stopPlacing(true);
     closeItemMenu(); closePropMenu(); closeVrPanel();
     if ($('#panel') && !$('#panel').hidden) closeSheet('#panel');
@@ -4330,6 +4343,7 @@
 
   // -- the list of site objects
   function openSiteKit() {
+    if (!window.VSNProps) return toast('Site objects are still loading. Try again in a moment.');
     if (scene.is('vr-mode')) return openVrSiteKit();
     openPanel('site', 'Site objects', (body) => {
       el('p', { class: 'fine' }, body).textContent = 'Pick one, then click on a model to place it: it stands on the spot you click, facing you, at real size for the model\'s scale. Click again to place another, Esc when you are done. In a Quest headset, press Y to open this list.';
@@ -4349,6 +4363,7 @@
   }
   let siteKitOpen = false;
   function openVrSiteKit() {
+    if (!window.VSNProps) return vrToast('Site objects are still loading.');
     const T = VSNProps.TYPES, W = 0.72, STEP = 0.085, rows = Math.ceil(T.length / 2);
     const H = 0.2 + rows * STEP + 0.12;
     const root = vrPanelBase(W, H, 'Site objects', 'Pick one, point at a model, pull the trigger. Y when done.', false);
