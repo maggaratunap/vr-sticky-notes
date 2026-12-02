@@ -28,7 +28,9 @@ const MAX_ROOMS = Number(env.MAX_ROOMS) || 200;
 const MB = 1024 * 1024;
 const MAX_MODEL_BYTES = (Number(env.MAX_MODEL_MB) || 80) * MB;
 const MAX_PDF_BYTES = (Number(env.MAX_PDF_MB) || 40) * MB;
-const MAX_ROOM_BYTES = (Number(env.MAX_ROOM_MB) || 500) * MB;
+// Per room. The real limit is usually the disk: uploads also stop when it is nearly full.
+const MAX_ROOM_BYTES = (Number(env.MAX_ROOM_MB) || 3000) * MB;
+const DISK_RESERVE = 150 * MB; // always left free for room state and heatmap files
 const MAX_TEXT = 280;
 
 let ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun1.l.google.com:19302' }];
@@ -436,9 +438,11 @@ const TYPES = {
 };
 
 function json(res, code, data) {
+  if (res.headersSent) return;
   res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(data));
 }
+const sendJson = json;
 
 function readJsonBody(req, limit = 8192) {
   return new Promise((resolve, reject) => {
@@ -490,7 +494,21 @@ async function validateUpload(file, ext) {
   return 'Unsupported file type.';
 }
 
+// Free space on the data disk (null if the system can't tell).
+async function diskFree() {
+  try { const st = await fsp.statfs(DATA_DIR); return st.bavail * st.bsize; } catch (e) { return null; }
+}
+
 async function handleUpload(req, res, slug, url) {
+  // A refusal is sent once the browser has finished sending the file: answering in the middle
+  // of the upload makes some proxies cut the connection, and the browser then shows only a
+  // vague network error instead of the reason.
+  const json = (r, code, obj) => {
+    if (req.complete || req.destroyed) return sendJson(r, code, obj);
+    req.resume();
+    req.once('end', () => sendJson(r, code, obj));
+    req.once('error', () => {});
+  };
   if (!registry.has(slug)) return json(res, 404, { error: 'Room not found.' });
   const room = getRoom(slug);
   const key = cleanText(req.headers['x-client-key'], 64);
@@ -529,7 +547,15 @@ async function handleUpload(req, res, slug, url) {
       return json(res, 409, { error: order.length === 1 ? `Booth ${order[0]} already has ${what}. Replace or remove one first, or pick another booth.` : `Every booth already has ${what}. Replace or remove one first.` });
     }
   }
-  if (roomBytes(room) + declared > MAX_ROOM_BYTES) return json(res, 413, { error: 'This room is out of storage space. Delete an object first.' });
+  const used = roomBytes(room) - (target ? target.size || 0 : 0); // a replaced file is deleted afterwards
+  if (used + declared > MAX_ROOM_BYTES) {
+    return json(res, 413, { error: `This room is full: its files take ${Math.round(used / MB)} MB of ${Math.round(MAX_ROOM_BYTES / MB)} MB. Remove a model or PDF first.` });
+  }
+  const free = await diskFree();
+  if (free !== null && free - declared < DISK_RESERVE) {
+    console.warn(`Upload refused: disk nearly full (${Math.round(free / MB)} MB free, file ${Math.round(declared / MB)} MB)`);
+    return json(res, 507, { error: `The server's disk is full (${Math.round(free / MB)} MB free). Remove models or PDFs you no longer need, or give the disk more space in the Render dashboard.` });
+  }
 
   const id = newId();
   const fileName = id + ext;
@@ -538,6 +564,15 @@ async function handleUpload(req, res, slug, url) {
   const tmp = dest + '.part';
   let size = 0; let aborted = false;
   const out = fs.createWriteStream(tmp);
+  out.on('error', (e) => { // the disk is full or can't be written
+    if (aborted) return;
+    aborted = true;
+    console.error('Upload write failed:', e.code || e.message);
+    req.unpipe(out);
+    fsp.unlink(tmp).catch(() => {});
+    json(res, 507, { error: e.code === 'ENOSPC' ? 'The server\'s disk is full. Remove models or PDFs you no longer need, or give the disk more space in the Render dashboard.' : `The server could not save the file (${e.code || 'error'}).` });
+  });
+  req.on('aborted', () => { if (!aborted) { aborted = true; out.destroy(); fsp.unlink(tmp).catch(() => {}); } });
   req.on('data', (c) => {
     size += c.length;
     if (size > limit && !aborted) {
@@ -545,7 +580,6 @@ async function handleUpload(req, res, slug, url) {
       out.destroy(); req.unpipe(out);
       fsp.unlink(tmp).catch(() => {});
       json(res, 413, { error: `File is too large. Limit is ${Math.round(limit / MB)} MB.` });
-      req.resume();
     }
   });
   req.pipe(out);
@@ -627,7 +661,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, {
         iceServers: relay ? relay.concat(ICE_SERVERS.filter((s) => [].concat(s.urls).some((u) => /^turns?:/.test(u)))) : ICE_SERVERS,
         relay: !!relay, noteColors: NOTE_COLORS, userColors: USER_COLORS, maxText: MAX_TEXT,
-        maxModelMB: MAX_MODEL_BYTES / MB, maxPdfMB: MAX_PDF_BYTES / MB, booths: BOOTH_COUNT, avatar: AVATAR
+        maxModelMB: MAX_MODEL_BYTES / MB, maxPdfMB: MAX_PDF_BYTES / MB, maxRoomMB: MAX_ROOM_BYTES / MB, booths: BOOTH_COUNT, avatar: AVATAR
       });
     }
 
@@ -1001,4 +1035,27 @@ setInterval(() => {
   }
 }, 30000);
 
-server.listen(PORT, () => console.log(`VR Sticky Notes running on http://localhost:${PORT}`));
+server.listen(PORT, () => { console.log(`VR Sticky Notes running on http://localhost:${PORT}`); tidyFiles(); });
+
+// At start: delete half-finished uploads and files that no object uses any more (left behind by
+// an interrupted upload or a replace), then log how full the disk is.
+async function tidyFiles() {
+  let freed = 0, total = 0;
+  let slugs = [];
+  try { slugs = await fsp.readdir(ROOMS_DIR); } catch (e) { /* no rooms yet */ }
+  for (const slug of slugs) {
+    let names;
+    try { names = await fsp.readdir(filesDir(slug)); } catch (e) { continue; }
+    let used = null;
+    try { used = new Set((JSON.parse(await fsp.readFile(path.join(roomDir(slug), 'state.json'), 'utf8')).items || []).map((it) => it.file).filter(Boolean)); } catch (e) { /* unreadable: delete nothing but .part */ }
+    if (rooms.has(slug)) for (const it of rooms.get(slug).items.values()) if (it.file && used) used.add(it.file);
+    for (const n of names) {
+      const f = path.join(filesDir(slug), n);
+      let st; try { st = await fsp.stat(f); } catch (e) { continue; }
+      const stale = n.endsWith('.part') ? Date.now() - st.mtimeMs > 10 * 60 * 1000 : used && !used.has(n);
+      if (stale) { await fsp.unlink(f).catch(() => {}); freed += st.size; } else total += st.size;
+    }
+  }
+  const free = await diskFree();
+  console.log(`Uploaded files: ${Math.round(total / MB)} MB${freed ? `, removed ${Math.round(freed / MB)} MB of leftovers` : ''}${free !== null ? `; disk free: ${Math.round(free / MB)} MB` : ''}`);
+}

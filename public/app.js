@@ -2184,7 +2184,8 @@
     } catch (e) {
       console.warn('pdf error', e);
       reportProblem('pdf-open', e);
-      rec.pageLabel && rec.pageLabel.setAttribute('text', { value: font3d(`Could not open PDF (${(e && e.name) || 'error'})`) });
+      const gone = e && (e.name === 'MissingPDFException' || /missing/i.test(e.message || ''));
+      rec.pageLabel && rec.pageLabel.setAttribute('text', { value: font3d(gone ? 'File missing on the server: replace it' : `Could not open PDF (${(e && e.name) || 'error'})`) });
     }
   }
 
@@ -2441,11 +2442,21 @@
         const where = exhibitOf(data.item);
         toast(xhr.status === 200 ? `Replaced. Loading "${data.item.name}"...` : where ? `Uploaded. "${data.item.name}" is going into booth ${where.booth.n}...` : `Uploaded. Loading "${data.item.name}"...`);
       } else {
-        $('#uploadMsg').textContent = data.error || `Upload failed (${xhr.status}).`;
+        const why = data.error || `Upload failed (${xhr.status}).`;
+        $('#uploadMsg').textContent = why;
+        $('#uploadProgress').hidden = true;
         $('#uploadGo').disabled = false;
+        toast(why, 7000);
+        reportProblem('upload', { name: `HTTP ${xhr.status}`, message: why });
       }
     };
-    xhr.onerror = () => { uploadXhr = null; $('#uploadMsg').textContent = 'Upload failed. Check your connection and try again.'; $('#uploadGo').disabled = false; };
+    xhr.onerror = () => {
+      uploadXhr = null;
+      const why = 'Upload failed: the connection dropped. Try again; if it keeps failing, the server may be out of space (see Objects for room storage).';
+      $('#uploadMsg').textContent = why; $('#uploadProgress').hidden = true; $('#uploadGo').disabled = false;
+      toast(why, 7000);
+      reportProblem('upload', { name: 'NetworkError', message: `${uploadFile && uploadFile.size ? Math.round(uploadFile.size / 1048576) + ' MB' : ''} upload dropped` });
+    };
     xhr.send(uploadFile);
   });
 
@@ -3405,6 +3416,11 @@
         if (canManage(d) && d.kind !== 'portal') tool('Replace', () => { closeSheet('#panel'); openUpload({ replace: d.id }); });
         if (canManage(d)) tool('Remove', () => deleteItem(d.id), 'danger');
         else el('p', { class: 'fine' }, li).textContent = NOT_YOURS;
+      }
+      const usedMB = [...items.values()].reduce((a, r) => a + (r.data.size || 0), 0) / 1048576;
+      if (config.maxRoomMB) {
+        const st = el('p', { class: 'fine' }, body);
+        st.textContent = `Room storage: ${Math.round(usedMB)} MB of ${Math.round(config.maxRoomMB)} MB used by uploaded files.`;
       }
       const actions = el('div', { class: 'actions' }, body);
       actions.style.marginTop = '14px';
