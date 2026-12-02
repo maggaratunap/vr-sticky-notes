@@ -311,6 +311,8 @@
         m.notes.forEach(addNote);
         for (const id of [...props.keys()]) removeProp(id);
         (m.props || []).forEach(addProp);
+        board = m.board || null; boardAdminData = m.boardAdmin || null;
+        renderBoard();
         boothLinks.clear();
         (m.links || []).forEach((l) => boothLinks.set(l.booth, l));
         renderBoothLinks();
@@ -366,6 +368,8 @@
         if (m.by === me.id && placing && !placing.moveId) toast(scene.is('vr-mode') ? 'Placed. Pull the trigger again for another, or press Y to finish.' : 'Placed. Click again for another, or press Esc to finish.', 2600);
         break;
       case 'prop-update': updateProp(m.prop); break;
+      case 'board': board = m.board || null; renderBoard(); break;
+      case 'board-admin': boardAdminData = m.board || null; refreshPanel('board'); break;
       case 'prop-delete': removeProp(m.id); break;
       case 'heat-rec': setHeatRec(m.rec, m.admin); break;
       case 'heat-data': drawHeat(m); break;
@@ -3050,6 +3054,7 @@
       devicesControl(body);
       if (me.isAdmin) heatControl(body);
       const actions = el('div', { class: 'actions' }, body);
+      if (me.isAdmin) { const sb = el('button', { class: 'btn', type: 'button' }, actions); sb.textContent = 'Survey ranking board'; sb.onclick = openBoardPanel; }
       const av = el('button', { class: 'btn', type: 'button' }, actions);
       av.textContent = 'Customize avatar';
       av.onclick = openAvatarEditor;
@@ -3382,6 +3387,177 @@
     show();
   }
 
+  // ---------------- survey ranking board ----------------
+  // A two-sided display standing in the open middle of the hall, showing the groups ranked by their
+  // Microsoft Forms (or Google Forms) scores. The admin uploads the results export (People >
+  // Survey ranking board); everyone in the room sees the board, in VR too.
+  let board = null, boardAdminData = null, boardEl = null, boardCanvas = null, boardTex = null;
+  const BOARD_HOME = [0, -6, 0]; // x, z, turn (degrees): mid-hall, facing the entrance
+  const BOARD = { w: 6.4, h: 3.6, bottom: 1.5 };
+  function ensureBoard() {
+    if (boardEl) return;
+    boardEl = el('a-entity', { class: 'score-board' }, scene);
+    const g = new THREE.Group();
+    boardCanvas = document.createElement('canvas'); boardCanvas.width = 2048; boardCanvas.height = 1152;
+    boardTex = new THREE.CanvasTexture(boardCanvas); boardTex.colorSpace = THREE.SRGBColorSpace; boardTex.anisotropy = 8;
+    const dark = new THREE.MeshStandardMaterial({ color: '#262b33', roughness: 0.5, metalness: 0.3 });
+    const frame = new THREE.Mesh(new THREE.BoxGeometry(BOARD.w + 0.24, BOARD.h + 0.24, 0.16), dark);
+    frame.position.y = BOARD.bottom + BOARD.h / 2; g.add(frame);
+    const scr = new THREE.MeshBasicMaterial({ map: boardTex, toneMapped: false });
+    for (const side of [1, -1]) { // the same picture on both faces
+      const m = new THREE.Mesh(new THREE.PlaneGeometry(BOARD.w, BOARD.h), scr);
+      m.position.set(0, BOARD.bottom + BOARD.h / 2, side * 0.085);
+      if (side < 0) m.rotation.y = Math.PI;
+      g.add(m);
+    }
+    for (const x of [-BOARD.w / 2 + 0.5, BOARD.w / 2 - 0.5]) {
+      const post = new THREE.Mesh(new THREE.BoxGeometry(0.14, BOARD.bottom, 0.14), dark); post.position.set(x, BOARD.bottom / 2, 0); g.add(post);
+      const foot = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.06, 1.2), dark); foot.position.set(x, 0.03, 0); g.add(foot);
+    }
+    g.traverse((o) => { if (o.isMesh && o.material === dark) { o.castShadow = true; o.receiveShadow = true; } });
+    boardEl.setObject3D('mesh', g);
+    vuiLive.add({ draw: drawBoard }); // redraw once the lettering font has loaded
+  }
+  function renderBoard() {
+    if (!board || !board.show) { if (boardEl) boardEl.setAttribute('visible', false); return; }
+    ensureBoard();
+    const [x, z, ry] = board.pos || BOARD_HOME;
+    boardEl.object3D.position.set(x, 0, z);
+    boardEl.object3D.rotation.set(0, THREE.MathUtils.degToRad(ry), 0);
+    boardEl.setAttribute('visible', true);
+    drawBoard();
+    if (window.VSNLook) VSNLook.refreshShadows();
+  }
+  const fmtScore = (v) => (Math.abs(v - Math.round(v)) < 0.005 ? String(Math.round(v)) : v.toFixed(Math.abs(v) < 10 ? 2 : 1));
+  function drawBoard() {
+    if (!boardCanvas || !board) return;
+    const ctx = boardCanvas.getContext('2d'), W = 2048, H = 1152, F = UI.font;
+    const bg = ctx.createLinearGradient(0, 0, 0, H); bg.addColorStop(0, '#17233d'); bg.addColorStop(1, '#0f1729');
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#2f6fc4'; ctx.fillRect(0, 0, W, 12);
+    ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'left';
+    ctx.fillStyle = '#ffffff'; ctx.font = `700 76px ${F}`;
+    ctx.fillText(fitText(ctx, board.title || 'Group rankings', W - 160), 80, 118);
+    const when = board.at ? new Date(board.at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
+    ctx.fillStyle = '#a9b6cc'; ctx.font = `500 34px ${F}`;
+    ctx.fillText(`Ranked by ${board.metric === 'avg' ? 'average score per response' : 'total score'}  ·  ${board.responses} response${board.responses === 1 ? '' : 's'}${when ? `  ·  updated ${when}` : ''}`, 82, 172);
+    const rows = board.rows.slice(0, 15);
+    if (!rows.length) {
+      ctx.fillStyle = '#d7deea'; ctx.font = `600 56px ${F}`; ctx.textAlign = 'center';
+      ctx.fillText('Waiting for responses', W / 2, H / 2 + 40);
+      boardTex.needsUpdate = true; return;
+    }
+    const key = board.metric === 'avg' ? 'avg' : 'total';
+    const top = Math.max(...rows.map((r) => r[key]), 1e-9);
+    const y0 = 220, avail = H - y0 - (board.groups > rows.length ? 70 : 30);
+    const rh = Math.min(118, avail / rows.length);
+    const MEDAL = ['#f2b705', '#c9d1db', '#d08a4b'];
+    const barX = 780, barMax = W - barX - 300;
+    rows.forEach((r, i) => {
+      const cy = y0 + rh * (i + 0.5);
+      if (i % 2 === 0) { ctx.fillStyle = 'rgba(255,255,255,0.035)'; ctx.fillRect(48, cy - rh / 2, W - 96, rh); }
+      const rad = rh * 0.32;
+      ctx.beginPath(); ctx.arc(130, cy, rad, 0, Math.PI * 2);
+      ctx.fillStyle = r.rank <= 3 ? MEDAL[r.rank - 1] : '#2a3a5c'; ctx.fill();
+      ctx.fillStyle = r.rank <= 3 ? '#17233d' : '#ffffff'; ctx.font = `700 ${Math.round(rh * 0.36)}px ${F}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(String(r.rank), 130, cy + 2);
+      ctx.textAlign = 'left'; ctx.fillStyle = '#ffffff'; ctx.font = `${r.rank === 1 ? 700 : 600} ${Math.round(rh * 0.42)}px ${F}`;
+      ctx.fillText(fitText(ctx, r.group, barX - 230), 200, cy + 2);
+      const bw = Math.max(8, (r[key] / top) * barMax), bh = rh * 0.46;
+      const grad = ctx.createLinearGradient(barX, 0, barX + bw, 0);
+      if (r.rank === 1) { grad.addColorStop(0, '#d99a00'); grad.addColorStop(1, '#f6c845'); } else { grad.addColorStop(0, '#2560ad'); grad.addColorStop(1, '#4d8fe0'); }
+      rrect(ctx, barX, cy - bh / 2, bw, bh, bh / 2); ctx.fillStyle = grad; ctx.fill();
+      ctx.textAlign = 'right'; ctx.fillStyle = '#ffffff'; ctx.font = `700 ${Math.round(rh * 0.4)}px ${F}`;
+      ctx.fillText(fmtScore(r[key]), W - 150, cy + 2);
+      ctx.fillStyle = '#8f9db6'; ctx.font = `500 ${Math.round(rh * 0.26)}px ${F}`;
+      ctx.fillText(`(${r.n})`, W - 70, cy + 2);
+    });
+    ctx.textBaseline = 'alphabetic';
+    if (board.groups > rows.length) { ctx.fillStyle = '#8f9db6'; ctx.font = `500 32px ${F}`; ctx.textAlign = 'left'; ctx.fillText(`+ ${board.groups - rows.length} more groups`, 82, H - 34); }
+    ctx.textAlign = 'right'; ctx.fillStyle = '#6f7d96'; ctx.font = `500 26px ${F}`; ctx.fillText('(responses)', W - 48, 172);
+    boardTex.needsUpdate = true;
+  }
+
+  // -- the admin's panel
+  async function uploadBoardFile(file) {
+    if (!file) return;
+    toast(`Reading "${file.name}"...`);
+    try {
+      const r = await fetch(`/api/rooms/${encodeURIComponent(ROOM)}/scores?name=${encodeURIComponent(file.name)}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Admin-Key': ADMIN }, body: file });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) return toast(data.error || `Could not read that file (${r.status}).`, 7000);
+      toast(`Ranked ${data.groups} group${data.groups === 1 ? '' : 's'} from ${data.responses} response${data.responses === 1 ? '' : 's'}.`, 4000);
+    } catch (e) { toast('Upload failed. Check your connection and try again.', 5000); }
+  }
+  function openBoardPanel() {
+    if (!me.isAdmin) return toast('Only the admin can set up the ranking board.');
+    openPanel('board', 'Survey ranking board', (body) => {
+      el('p', { class: 'fine' }, body).textContent = 'Ranks the groups from your survey responses on a display in the middle of the hall that everyone in the room sees (in VR too). In Microsoft Forms open Responses, then "Open results in Excel" (or ... > Download a copy) and upload that file here. Upload a newer export any time to update the board. Names, emails, times and comments are not kept.';
+      const up = el('div', { class: 'actions' }, body);
+      const pick = el('input', { type: 'file', accept: '.xlsx,.csv', hidden: '' }, up);
+      const ub = el('button', { type: 'button', class: 'btn primary' }, up);
+      ub.textContent = boardAdminData ? 'Upload a newer export' : 'Upload Forms results (.xlsx or .csv)';
+      ub.onclick = () => pick.click();
+      pick.onchange = () => { uploadBoardFile(pick.files[0]); pick.value = ''; };
+      const b = boardAdminData;
+      if (!b) return;
+      const c = b.config, R = b.ranking;
+      el('p', { class: 'fine' }, body).textContent = `${b.file} · uploaded ${new Date(b.at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })} · ${R.responses} responses counted · ${R.rows.length} groups`;
+      const set = (patch) => send({ type: 'board-config', ...patch });
+      const box = el('div', { class: 'heatctl boardctl' }, body);
+      el('span', { class: 'label' }, box).textContent = 'Board title';
+      const ti = el('input', { type: 'text', maxlength: '60', value: c.title || 'Group rankings', 'aria-label': 'Board title' }, box);
+      ti.style.width = '100%';
+      ti.onchange = () => set({ title: ti.value });
+      const seg = (label, opts, cur, fn) => {
+        const g = el('div', { class: 'gfx' }, box);
+        el('span', { class: 'label' }, g).textContent = label;
+        const s = el('div', { class: 'seg', role: 'group', 'aria-label': label }, g);
+        opts.forEach(([v, l]) => { const bt = el('button', { type: 'button', 'aria-pressed': String(cur === v) }, s); bt.textContent = l; bt.onclick = () => fn(v); });
+      };
+      seg('Rank by', [['total', 'Total score'], ['avg', 'Average per response']], c.metric === 'avg' ? 'avg' : 'total', (v) => set({ metric: v }));
+      el('p', { class: 'fine' }, box).textContent = 'Total favours groups that received more responses; the average is fairer when the numbers differ.';
+      seg('The survey has', [['long', 'A question naming the group'], ['wide', 'One question per group']], c.layout, (v) => set({ layout: v }));
+      if (c.layout !== 'wide') {
+        const g = el('div', { class: 'gfx' }, box);
+        el('span', { class: 'label' }, g).textContent = 'Question that names the group';
+        const sel = el('select', { 'aria-label': 'Group question' }, g);
+        b.heads.forEach((h, j) => { const o = el('option', { value: String(j) }, sel); o.textContent = h.slice(0, 80); if (j === c.group) o.selected = true; });
+        sel.onchange = () => set({ group: Number(sel.value), scores: (c.scores || []).filter((j) => j !== Number(sel.value)) });
+      }
+      el('span', { class: 'label' }, box).textContent = c.layout === 'wide' ? 'Rating questions (each names its group)' : 'Rating questions added up for the score';
+      b.heads.forEach((h, j) => {
+        if (b.kinds[j] !== 'score' || (c.layout !== 'wide' && j === c.group)) return;
+        const l = el('label', { class: 'check' }, box);
+        const i = el('input', { type: 'checkbox' }, l);
+        i.checked = (c.scores || []).includes(j);
+        l.appendChild(document.createTextNode(' ' + h.slice(0, 90)));
+        i.onchange = () => set({ scores: i.checked ? [...(c.scores || []), j] : (c.scores || []).filter((x) => x !== j) });
+      });
+      const sw = el('label', { class: 'check switch' }, box);
+      const si = el('input', { type: 'checkbox' }, sw); si.checked = c.show !== false;
+      sw.appendChild(document.createTextNode(' Show the board in the hall'));
+      si.onchange = () => set({ show: si.checked });
+      const acts = el('div', { class: 'actions' }, box);
+      const mv = el('button', { type: 'button', class: 'btn' }, acts); mv.textContent = 'Move it in front of me';
+      mv.onclick = () => { const f = viewerFrame(7); set({ pos: [f.p[0], f.p[2], f.ry], show: true }); };
+      const home = el('button', { type: 'button', class: 'btn' }, acts); home.textContent = 'Back to the middle';
+      home.onclick = () => set({ pos: null });
+      const rm = el('button', { type: 'button', class: 'btn danger' }, acts); rm.textContent = 'Remove the results';
+      rm.onclick = () => { if (confirm('Remove the survey results and the board for everyone?')) send({ type: 'board-clear' }); };
+      // the ranking itself, so it can be checked before (or without) showing it
+      const ul = el('ul', { class: 'objs' }, body);
+      R.rows.forEach((r) => {
+        const li = el('li', {}, ul);
+        const head = el('div', { class: 'head' }, li);
+        el('b', {}, head).textContent = `${r.rank}. ${r.group}`;
+        el('span', { class: 'meta' }, head).textContent = c.metric === 'avg' ? `${fmtScore(r.avg)} avg` : `${fmtScore(r.total)} total`;
+        el('div', { class: 'meta' }, li).textContent = `Total ${fmtScore(r.total)} · average ${fmtScore(r.avg)} per response · ${r.n} response${r.n === 1 ? '' : 's'}`;
+      });
+      if (!R.rows.length) el('p', { class: 'empty' }, body).textContent = 'No group could be scored with these settings: check the group question and the rating questions above.';
+    });
+  }
+
   function showObjects() {
     openPanel('objects', 'Objects in this room', (body) => {
       if (!items.size) {
@@ -3433,6 +3609,7 @@
       const site = el('button', { class: 'btn', type: 'button' }, actions);
       site.textContent = 'Site objects (cranes, trailers...)';
       site.onclick = openSiteKit;
+      if (me.isAdmin) { const sb = el('button', { class: 'btn', type: 'button' }, actions); sb.textContent = 'Survey ranking board'; sb.onclick = openBoardPanel; }
     });
   }
 
@@ -4695,5 +4872,5 @@
   }
   boot();
 
-  window.vsn = { me, peers, notes, items, props, boothLinks, booths: BOOTHS, send, get room() { return ROOM; } };
+  window.vsn = { me, peers, notes, items, props, get board() { return board; }, boothLinks, booths: BOOTHS, send, get room() { return ROOM; } };
 })();

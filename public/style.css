@@ -143,6 +143,8 @@ details.fine li { margin-bottom: 6px; }
 .heatctl .switch { margin: 6px 0; font-weight: 500; }
 .heatctl .seg { margin: 8px 0 4px; }
 .heatctl .actions { margin-top: 10px; }
+.heatctl.boardctl { background: rgba(47, 111, 196, 0.06); border-color: rgba(47, 111, 196, 0.2); }
+.boardctl .check { display: block; margin: 4px 0; }
 .heat-legend { height: 10px; border-radius: 5px; margin: 8px 0 2px; background: linear-gradient(90deg, rgba(40, 90, 255, 0.35), #18c0c8, #3cc84a, #f5d020, #e8452c); }
 .heat-legend-row { display: flex; justify-content: space-between; font-size: 0.75rem; color: var(--steel); }
 @media (max-width: 520px) { .chip .lbl { display: none; } .chip:not(.room-chip) { width: 40px; padding: 0; justify-content: center; } }

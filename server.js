@@ -12,6 +12,7 @@ const fsp = fs.promises;
 const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
+const scoreboard = require('./scoreboard');
 
 const env = process.env;
 const PORT = Number(env.PORT) || 3000;
@@ -632,6 +633,71 @@ async function handleUpload(req, res, slug, url) {
   out.on('error', () => { if (!aborted) json(res, 500, { error: 'Could not save the file.' }); });
 }
 
+// ---------- survey ranking board ----------
+// The admin uploads a Microsoft Forms (or Google Forms) results export; everyone in the room sees
+// the groups ranked on a display in the hall. Kept in rooms/<slug>/scoreboard.json without the
+// respondents' names, emails or free-text answers (see scoreboard.js).
+const boardFile = (slug) => path.join(roomDir(slug), 'scoreboard.json');
+function boardOf(room) {
+  if (room.board === undefined) {
+    try { room.board = JSON.parse(fs.readFileSync(boardFile(room.slug), 'utf8')); } catch (e) { room.board = null; }
+  }
+  return room.board;
+}
+function boardPublic(room) {
+  const b = boardOf(room);
+  if (!b) return null;
+  const r = scoreboard.rank(b.table, b.config);
+  return { title: b.config.title || 'Group rankings', metric: b.config.metric || 'total', show: b.config.show !== false, pos: b.config.pos || null, rows: r.rows.slice(0, 20), groups: r.rows.length, responses: r.responses, at: b.at };
+}
+function boardAdmin(room) {
+  const b = boardOf(room);
+  if (!b) return null;
+  return { file: b.file, at: b.at, heads: b.table.heads, kinds: b.table.kinds, config: b.config, ranking: scoreboard.rank(b.table, b.config) };
+}
+function sendBoard(room) {
+  const pub = boardPublic(room), adm = boardAdmin(room);
+  for (const ws of room.clients.values()) {
+    if (!ws.user) continue;
+    send(ws, { type: 'board', board: pub });
+    if (ws.user.isAdmin) send(ws, { type: 'board-admin', board: adm });
+  }
+}
+async function saveBoard(room) {
+  if (room.board) { await fsp.mkdir(roomDir(room.slug), { recursive: true }); await writeJsonAtomic(boardFile(room.slug), room.board); }
+  else await fsp.unlink(boardFile(room.slug)).catch(() => {});
+}
+function readRaw(req, limit) {
+  return new Promise((resolve, reject) => {
+    const parts = []; let n = 0, over = false;
+    req.on('data', (c) => { n += c.length; if (n > limit) over = true; else parts.push(c); });
+    req.on('end', () => (over ? reject(new Error('That file is too large (10 MB at most).')) : resolve(Buffer.concat(parts))));
+    req.on('error', reject);
+  });
+}
+async function handleBoardUpload(req, res, slug, url) {
+  if (!isAdmin(req.headers['x-admin-key'])) { req.resume(); return req.once('end', () => json(res, 403, { error: 'Only the admin can upload survey results.' })); }
+  const room = getRoom(slug);
+  const name = cleanText(url.searchParams.get('name'), 120) || 'results';
+  const ext = path.extname(name).toLowerCase();
+  if (!['.xlsx', '.csv', '.tsv', '.txt'].includes(ext)) { req.resume(); return req.once('end', () => json(res, 415, { error: 'Upload the results as an Excel (.xlsx) or .csv file. In Microsoft Forms: Responses, then Open results in Excel (or Download a copy).' })); }
+  try {
+    const buf = await readRaw(req, 10 * MB);
+    const { table, config } = await scoreboard.load(buf, ext);
+    const prev = boardOf(room);
+    const keep = prev && prev.config ? { metric: prev.config.metric, title: prev.config.title, show: prev.config.show, pos: prev.config.pos } : {};
+    // a newer export of the same form keeps the earlier column choices
+    const same = prev && prev.table && prev.table.heads.join('\u0001') === table.heads.join('\u0001');
+    room.board = { file: name, at: Date.now(), table, config: { ...(same ? prev.config : config), ...keep, show: keep.show !== false } };
+    await saveBoard(room);
+    sendBoard(room);
+    const r = scoreboard.rank(table, room.board.config);
+    return json(res, 200, { ok: true, responses: r.responses, groups: r.rows.length });
+  } catch (e) {
+    return json(res, 422, { error: e.message || 'Could not read that file.' });
+  }
+}
+
 async function deleteRoom(slug) {
   const room = rooms.get(slug);
   registry.delete(slug);
@@ -720,6 +786,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: true });
       }
       if (sub === '/upload' && m === 'POST') return handleUpload(req, res, slug, url);
+      if (sub === '/scores' && m === 'POST') return handleBoardUpload(req, res, slug, url);
       if (sub === '/heat.csv' && m === 'GET') {
         if (!isAdmin(req.headers['x-admin-key'])) return json(res, 403, { error: 'Only the admin can download heatmap data.' });
         const room = getRoom(slug);
@@ -816,6 +883,7 @@ wss.on('connection', (ws, req) => {
         items: [...room.items.values()].map((it) => itemFor(key, slug, it)),
         links: [...room.links.values()].map((l) => linkFor(key, l)),
         props: [...room.props.values()],
+        board: boardPublic(room), boardAdmin: ws.user.isAdmin ? boardAdmin(room) : undefined,
         heatRec: heatPublic(heatOf(room)), heat: ws.user.isAdmin ? heatState(heatOf(room)) : undefined,
         notes: [...room.notes.values()].map((n) => noteFor(key, ws.user.isAdmin, n))
       });
@@ -957,6 +1025,22 @@ wss.on('connection', (ws, req) => {
         if (!u.isAdmin) return;
         const heat = heatOf(room);
         send(ws, { type: 'heat-data', state: heatState(heat), pos: heat.pos, pdf: heat.pdf, model: heat.model, world: heat.world, cells: { pos: HEAT_POS_CELL, world: HEAT_WORLD_CELL, pdf: HEAT_PDF_GRID } });
+        break;
+      }
+      case 'board-config': {
+        if (!u.isAdmin) return send(ws, { type: 'error', message: 'Only the admin can change the ranking board.' });
+        const b = boardOf(room);
+        if (!b) return;
+        b.config = scoreboard.cleanConfig(b.table, b.config, m);
+        saveBoard(room).catch(() => {});
+        sendBoard(room);
+        break;
+      }
+      case 'board-clear': {
+        if (!u.isAdmin) return send(ws, { type: 'error', message: 'Only the admin can remove the survey results.' });
+        room.board = null;
+        saveBoard(room).catch(() => {});
+        sendBoard(room);
         break;
       }
       case 'heat-wipe': {
