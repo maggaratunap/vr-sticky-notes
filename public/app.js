@@ -119,7 +119,7 @@
   let vrToastTimer;
   function vrToast(msg, ms = 2200) {
     const t = $('#vrToast');
-    t.setAttribute('text', { value: font3d(msg) });
+    t.setAttribute('vui', { kind: 'text', label: msg, w: 0.62, size: 0.021, weight: 500, color: '#ffffff', align: 'center', anchor: 'center', bg: 'rgba(38, 43, 51, 0.92)', top: true });
     t.setAttribute('visible', true);
     clearTimeout(vrToastTimer);
     vrToastTimer = setTimeout(() => t.setAttribute('visible', false), ms);
@@ -1023,7 +1023,7 @@
           b.plaqueText = label;
           b.plaque.setAttribute('visible', show);
           b.plaque.classList.toggle('clickable', show);
-          if (show) b.plaque.setAttribute('text', { value: label });
+          if (show) setBtnLabel(b.plaque, label);
           refreshRaycasters();
         }
       }
@@ -1283,7 +1283,6 @@
         ? vrButton(b.group, `${font3d(l.label).slice(0, 22)}\nOpen form >`, x, 0, 0.86, 0.24, () => openBoothForm(b.n), { color: '#1f7a5a', hover: '#2aa077', charSize: 0.042 })
         : vrButton(b.group, '+ Form link', x, 0, 0.6, 0.12, () => openBoothForm(b.n), { color: '#4a515c', hover: '#2f6fc4', charSize: 0.04 });
       b.formSign.setAttribute('position', `${x} ${l ? 1.22 : 1.16} ${BOOTH_D - 0.12}`);
-      if (l) b.formSign.setAttribute('text', { wrapCount: Math.max(16, Math.min(22, font3d(l.label).length) + 2) });
     }
     refreshPointersSoon();
   }
@@ -2576,7 +2575,7 @@
   }
   // Page turning inside the object menu, so it is always at hand while the menu is open.
   function syncMenuPages(rec) {
-    if (scene.is('vr-mode')) { if (vrPageText) vrPageText.setAttribute('text', { value: rec.pages ? `Page ${rec.data.page || 1} of ${rec.pages}` : 'Loading...' }); return; }
+    if (scene.is('vr-mode')) { if (vrPageText) setVrText(vrPageText, rec.pages ? `Page ${rec.data.page || 1} of ${rec.pages}` : 'Loading...'); return; }
     $('#menuPageLbl').textContent = rec.pages ? `${rec.data.page || 1} / ${rec.pages}` : '...';
     $('#menuPrev').disabled = !rec.pages || (rec.data.page || 1) <= 1;
     $('#menuNext').disabled = !rec.pages || (rec.data.page || 1) >= rec.pages;
@@ -2791,7 +2790,7 @@
   function syncSectionUI() {
     const rec = sectionId && items.get(sectionId);
     if (!rec) return;
-    if (scene.is('vr-mode')) { if (vrSectionText) vrSectionText.setAttribute('text', 'value', font3d(`${cutLabel(rec.data.cut)}\n${cutText(rec)}`)); return; }
+    if (scene.is('vr-mode')) { if (vrSectionText) setVrText(vrSectionText, (`${cutLabel(rec.data.cut)}\n${cutText(rec)}`)); return; }
     if ($('#section').hidden) return;
     const c = rec.data.cut;
     $('#section').querySelectorAll('[data-cut]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.cut === 'off' ? !c : !!c && 'a-' + c.a === b.dataset.cut)));
@@ -3447,19 +3446,170 @@
 
   // A flat 3D button. Its label is sized to fit inside the button: charSize is the width of
   // one character in metres, and long labels shrink so they never spill past the edges.
+  // ---------------- VR interface pieces ----------------
+  // Panels, buttons and labels in VR are drawn onto small images with the same font, colours and
+  // rounded shapes as the on-screen interface (Archivo on frosted white, white buttons with a
+  // hairline border, blue primary buttons, red for removing), instead of 3D text on dark squares.
+  const UI = {
+    font: '"Archivo", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+    ink: '#262b33', ink2: '#4b5360', steel: '#6f7782', blue: '#2f6fc4', blueDark: '#2560ad', blueInk: '#1f4f92',
+    wash: '#e4edf9', danger: '#b4373f', dangerWash: '#fbe9ea', panel: 'rgba(249, 250, 252, 0.97)', hairline: 'rgba(38, 43, 51, 0.16)',
+    PX: 1400 // image pixels per metre: sharp at arm's length in a Quest 3
+  };
+  const vuiLive = new Set();
+  if (document.fonts && document.fonts.load) {
+    Promise.all(['500 32px Archivo', '600 32px Archivo', '700 32px Archivo'].map((f) => document.fonts.load(f).catch(() => {})))
+      .then(() => vuiLive.forEach((c) => c.draw()));
+  }
+  function rrect(ctx, x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+  }
+  function wrapCanvas(ctx, text, maxW) {
+    const out = [];
+    String(text).split('\n').forEach((para) => {
+      const words = para.split(/(\s+)/);
+      let line = '';
+      for (const w of words) {
+        const t = line + w;
+        if (ctx.measureText(t).width > maxW && line.trim()) { out.push(line.trimEnd()); line = w.trimStart(); }
+        else line = t;
+      }
+      out.push(line.trimEnd());
+    });
+    return out;
+  }
+  // Button looks. 'solid' uses its own fill (booth signs, colour swatches).
+  const BTN = {
+    default: { fill: '#ffffff', edge: UI.hairline, ink: UI.ink, hFill: '#eef3fb', hEdge: UI.blue, hInk: UI.blueInk },
+    primary: { fill: UI.blue, edge: UI.blue, ink: '#ffffff', hFill: UI.blueDark, hEdge: UI.blueDark, hInk: '#ffffff' },
+    danger: { fill: '#ffffff', edge: 'rgba(180, 55, 63, 0.4)', ink: UI.danger, hFill: UI.dangerWash, hEdge: UI.danger, hInk: UI.danger },
+    on: { fill: UI.wash, edge: UI.blue, ink: UI.blueInk, hFill: '#d6e4f7', hEdge: UI.blue, hInk: UI.blueInk },
+    disabled: { fill: '#eceef0', edge: 'rgba(38, 43, 51, 0.08)', ink: '#8a929c', hFill: '#eceef0', hEdge: 'rgba(38, 43, 51, 0.08)', hInk: '#8a929c' }
+  };
+  AFRAME.registerComponent('vui', {
+    schema: {
+      kind: { default: 'text' }, // text | button | panel
+      w: { default: 0.3 }, h: { default: 0.07 },
+      label: { default: '' }, sub: { default: '' },
+      variant: { default: 'default' }, fill: { default: '' }, hover: { default: '' }, ink: { default: '' },
+      size: { default: 0.026 }, weight: { default: 600 }, color: { default: '' },
+      align: { default: 'left' }, anchor: { default: 'center' }, bg: { default: '' }, top: { default: false }
+    },
+    init() {
+      this.canvas = document.createElement('canvas');
+      this.ctx = this.canvas.getContext('2d');
+      this.tex = new THREE.CanvasTexture(this.canvas);
+      this.tex.colorSpace = THREE.SRGBColorSpace;
+      this.tex.anisotropy = 4;
+      this.mat = new THREE.MeshBasicMaterial({ map: this.tex, transparent: true, toneMapped: false, depthWrite: false });
+      this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), this.mat);
+      this.hovered = false;
+      this.el.setObject3D('mesh', this.mesh);
+      if (this.data.kind === 'button') {
+        this.el.addEventListener('mouseenter', () => { this.hovered = true; this.draw(); });
+        this.el.addEventListener('mouseleave', () => { this.hovered = false; this.draw(); });
+      }
+      vuiLive.add(this);
+    },
+    update() {
+      const solid = this.data.kind !== 'text' && !this.data.top;
+      this.mat.depthTest = !this.data.top;
+      // panels and buttons hide whatever is behind them; their see-through rounded corners don't
+      this.mat.depthWrite = solid;
+      this.mat.alphaTest = solid ? 0.02 : 0;
+      this.mat.needsUpdate = true;
+      this.mesh.renderOrder = this.data.top ? 999 : this.data.kind === 'panel' ? 1 : 2;
+      this.draw();
+    },
+    remove() { vuiLive.delete(this); this.tex.dispose(); this.mat.dispose(); this.mesh.geometry.dispose(); this.el.removeObject3D('mesh'); },
+    draw() {
+      const d = this.data, ctx = this.ctx, PX = UI.PX;
+      const font = (size, weight) => `${weight} ${Math.round(size * PX)}px ${UI.font}`;
+      let w = d.w, h = d.h;
+      if (d.kind === 'text') { // height follows the wrapped text
+        ctx.font = font(d.size, d.weight);
+        const pad = d.bg ? 0.016 : 0.002;
+        const lines = wrapCanvas(ctx, d.label, (w - pad * 2) * PX);
+        h = lines.length * d.size * 1.32 + pad * 2;
+        this.lines = lines; this.pad = pad;
+      }
+      const cw = Math.max(8, Math.min(2048, Math.round(w * PX))), ch = Math.max(8, Math.min(2048, Math.round(h * PX)));
+      const sx = cw / (w * PX), sy = ch / (h * PX);
+      if (this.canvas.width !== cw || this.canvas.height !== ch) { this.canvas.width = cw; this.canvas.height = ch; this.tex.dispose(); }
+      ctx.setTransform(sx, 0, 0, sy, 0, 0);
+      ctx.clearRect(0, 0, w * PX, h * PX);
+      const W = w * PX, H = h * PX;
+      if (d.kind === 'panel') {
+        rrect(ctx, 2, 2, W - 4, H - 4, 0.024 * PX);
+        ctx.fillStyle = UI.panel; ctx.fill();
+        ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(38, 43, 51, 0.10)'; ctx.stroke();
+        const padX = 0.04 * PX;
+        ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'left';
+        ctx.fillStyle = UI.ink; ctx.font = font(0.032, 700);
+        ctx.fillText(fitText(ctx, d.label, W - padX * 2), padX, 0.062 * PX);
+        if (d.sub) { ctx.fillStyle = UI.steel; ctx.font = font(0.022, 500); ctx.fillText(fitText(ctx, d.sub, W - padX * 2), padX, 0.1 * PX); }
+      } else if (d.kind === 'button') {
+        const look = d.variant === 'solid' ? { fill: d.fill, edge: d.fill, ink: d.ink || '#ffffff', hFill: d.hover || d.fill, hEdge: d.hover || d.fill, hInk: d.ink || '#ffffff' } : (BTN[d.variant] || BTN.default);
+        const hv = this.hovered;
+        rrect(ctx, 3, 3, W - 6, H - 6, Math.min(0.018, h * 0.32) * PX);
+        ctx.fillStyle = hv ? look.hFill : look.fill; ctx.fill();
+        ctx.lineWidth = hv && d.variant !== 'solid' ? 5 : 3; ctx.strokeStyle = hv ? look.hEdge : look.edge; ctx.stroke();
+        if (d.label) {
+          ctx.fillStyle = hv ? look.hInk : look.ink;
+          ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          const lines = String(d.label).split('\n');
+          let size = d.size;
+          ctx.font = font(size, d.weight);
+          const maxW = W - 0.02 * PX;
+          const widest = () => Math.max(...lines.map((l) => ctx.measureText(l).width));
+          while (widest() > maxW && size > d.size * 0.6) { size *= 0.94; ctx.font = font(size, d.weight); }
+          const lh = size * 1.22 * PX, y0 = H / 2 - (lines.length - 1) * lh / 2;
+          lines.forEach((l, i) => ctx.fillText(fitText(ctx, l, maxW), W / 2, y0 + i * lh));
+        }
+      } else {
+        if (d.bg) { rrect(ctx, 0, 0, W, H, 0.016 * PX); ctx.fillStyle = d.bg; ctx.fill(); }
+        ctx.font = font(d.size, d.weight);
+        ctx.fillStyle = d.color || UI.ink; ctx.textBaseline = 'middle';
+        ctx.textAlign = d.align === 'center' ? 'center' : d.align === 'right' ? 'right' : 'left';
+        const x = d.align === 'center' ? W / 2 : d.align === 'right' ? W - this.pad * PX : this.pad * PX;
+        const lh = d.size * 1.32 * PX;
+        this.lines.forEach((l, i) => ctx.fillText(l, x, this.pad * PX + lh * (i + 0.5)));
+      }
+      this.tex.needsUpdate = true;
+      this.mesh.scale.set(w, h, 1);
+      // anchor: where the entity's position sits on the shape (A-Frame text style)
+      this.mesh.position.x = d.anchor === 'left' ? w / 2 : d.anchor === 'right' ? -w / 2 : 0;
+      this.height = h;
+    }
+  });
+  function fitText(ctx, s, maxW) {
+    s = String(s);
+    if (ctx.measureText(s).width <= maxW) return s;
+    while (s.length > 1 && ctx.measureText(s + '...').width > maxW) s = s.slice(0, -1);
+    return s + '...';
+  }
+  // A label in a VR panel. anchor 'left' puts its left edge at x.
+  function vrText(parent, value, x, y, o) {
+    o = o || {};
+    const t = el('a-entity', { position: `${x} ${y} 0.004` }, parent);
+    t.setAttribute('vui', { kind: 'text', label: value, w: o.w || 0.6, size: o.size || 0.024, weight: o.weight || 500, color: o.color || UI.ink,
+      align: o.align || 'left', anchor: o.anchor || 'left', bg: o.bg || '', top: !!o.top });
+    return t;
+  }
+  const setVrText = (t, value) => t && t.setAttribute('vui', 'label', value);
+  const setBtnLabel = (b, value) => b && b.setAttribute('vui', 'label', value);
+
   function vrButton(parent, label, x, y, w, h, onClick, opts) {
     opts = opts || {};
-    const base = opts.color || '#363c47';
+    const c = String(opts.color || '').toLowerCase();
+    const variant = opts.variant || (c === '#2f6fc4' ? 'primary' : c === '#5b3439' || c === '#b4373f' ? 'danger' : c === '#30353e' ? 'disabled'
+      : !c || c === '#363c47' || c === '#2b3e5c' ? 'default' : 'solid');
     const b = el('a-entity', { class: 'clickable', position: `${x} ${y} 0.004` }, parent);
-    b.setAttribute('geometry', { primitive: 'plane', width: w, height: h });
-    b.setAttribute('material', { color: base, shader: 'flat' });
-    const tw = w * 0.88;
-    const charSize = Math.min(opts.charSize || 0.028, h * 0.55);
-    const wrap = Math.max(String(label).length + 1, Math.round(tw / charSize), 2);
-    b.setAttribute('text', { value: label, align: 'center', anchor: 'center', baseline: 'center', color: opts.textColor || '#ffffff', width: tw, wrapCount: wrap, zOffset: 0.002 });
-    if (window.VSNLook) VSNLook.untoned(b);
-    b.addEventListener('mouseenter', () => b.setAttribute('material', 'color', opts.hover || '#2f6fc4'));
-    b.addEventListener('mouseleave', () => b.setAttribute('material', 'color', base));
+    b.setAttribute('vui', { kind: 'button', w, h, label, variant, fill: variant === 'solid' ? opts.color : '', hover: variant === 'solid' ? (opts.hover || opts.color) : '',
+      ink: opts.textColor && variant === 'solid' ? opts.textColor : '', size: Math.min((opts.charSize || 0.028) * 1.05, h * 0.5), weight: 600 });
     b.addEventListener('click', (e) => { e.stopPropagation(); if (!fromDrag(e)) onClick(b); });
     return b;
   }
@@ -3481,16 +3631,14 @@
     vrKb = root;
     inFrontOfViewer(root, 1.0, -0.2);
     const bg = el('a-entity', { position: '0 0.065 -0.002' }, root);
-    bg.setAttribute('geometry', { primitive: 'plane', width: 1.04, height: 0.93 });
-    bg.setAttribute('material', { color: '#262b33', shader: 'flat', opacity: 0.94, transparent: true });
-    const title = el('a-entity', { position: '-0.49 0.475 0.003' }, root);
-    title.setAttribute('text', { value: current ? 'Edit sticky note' : 'New sticky note', color: '#ffffff', width: 0.6, wrapCount: 24, anchor: 'left' });
-    const preview = el('a-entity', { position: '0 0.375 0.003' }, root);
+    bg.setAttribute('vui', { kind: 'panel', w: 1.04, h: 0.95, label: current ? 'Edit sticky note' : 'New sticky note' });
+    const preview = el('a-entity', { position: '0 0.375 0.001' }, root);
     preview.setAttribute('geometry', { primitive: 'plane', width: 0.98, height: 0.13 });
     preview.setAttribute('material', { color, shader: 'flat' });
-    preview.setAttribute('text', { value: '', color: '#1d1d1f', width: 0.93, wrapCount: 40, align: 'left', anchor: 'center', baseline: 'center', zOffset: 0.002 });
+    if (window.VSNLook) VSNLook.untoned(preview);
+    const previewText = vrText(preview, '', -0.47, 0, { w: 0.94, size: 0.026, color: '#1d1d1f' });
     const showText = () => {
-      preview.setAttribute('text', { value: wrapLines(font3d(text) + '_', 38).slice(-3).join('\n') });
+      setVrText(previewText, wrapLines(text + '_', 52).slice(-3).join('\n'));
       preview.setAttribute('material', 'color', color);
       if (ghost) ghost.setAttribute('material', 'color', color);
     };
@@ -3514,7 +3662,7 @@
         if (/[a-z]/.test(ch)) letterKeys.push({ k, ch });
       });
     });
-    const refreshKeys = () => letterKeys.forEach(({ k, ch }) => k.setAttribute('text', { value: shift ? ch.toUpperCase() : ch }));
+    const refreshKeys = () => letterKeys.forEach(({ k, ch }) => setBtnLabel(k, shift ? ch.toUpperCase() : ch));
 
     const by = 0.15 - 4 * PITCH;
     vrButton(root, 'Shift', -0.38, by, 0.18, KEY, () => { shift = !shift; refreshKeys(); }, { charSize: 0.03 });
@@ -3549,15 +3697,14 @@
     const paperH = lines.length * LH + 0.06;
     const total = paperH + 0.22;
     const bg = el('a-entity', { position: '0 0 -0.002' }, root);
-    bg.setAttribute('geometry', { primitive: 'plane', width: W + 0.06, height: total });
-    bg.setAttribute('material', { color: '#262b33', shader: 'flat', opacity: 0.94, transparent: true });
+    bg.setAttribute('vui', { kind: 'panel', w: W + 0.06, h: total });
     const top = total / 2;
-    const paper = el('a-entity', { position: `0 ${top - 0.03 - paperH / 2} 0.003` }, root);
+    const paper = el('a-entity', { position: `0 ${top - 0.03 - paperH / 2} 0.001` }, root);
     paper.setAttribute('geometry', { primitive: 'plane', width: W, height: paperH });
     paper.setAttribute('material', { color: n.color, shader: 'flat' });
-    paper.setAttribute('text', { value: lines.join('\n'), color: '#1d1d1f', width: W - 0.06, wrapCount: 32, align: 'left', anchor: 'center', baseline: 'center', zOffset: 0.002 });
-    const meta = el('a-entity', { position: `${-W / 2} ${top - 0.03 - paperH - 0.04} 0.003` }, root);
-    meta.setAttribute('text', { value: font3d(`${n.author} - ${ago(n.ts)}`), color: '#c9ced8', width: 0.6, wrapCount: 34, anchor: 'left' });
+    if (window.VSNLook) VSNLook.untoned(paper);
+    vrText(paper, n.text, -W / 2 + 0.03, 0, { w: W - 0.06, size: 0.03, color: '#1d1d1f' });
+    vrText(root, `${n.author}, ${ago(n.ts)}`, -W / 2, top - 0.03 - paperH - 0.04, { w: 0.6, size: 0.022, color: UI.steel });
     const y = -top + 0.06;
     const btns = [[`${n.voted ? 'Voted' : '+1'}${n.votes ? ` (${n.votes})` : ''}`, () => send({ type: 'note-vote', id: n.id })]];
     if (n.mine) btns.push(['Edit', () => { closeVrPanel(); compose({ mode: 'edit', id: n.id }); }]);
@@ -3588,15 +3735,7 @@
     }
     else inFrontOfViewer(root, 1.0, -0.18);
     const bg = el('a-entity', { position: '0 0 -0.002' }, root);
-    bg.setAttribute('geometry', { primitive: 'plane', width, height });
-    bg.setAttribute('material', { color: '#262b33', shader: 'flat', opacity: 0.94, transparent: true });
-    if (window.VSNLook) VSNLook.untoned(bg);
-    const t = el('a-entity', { position: `${-width / 2 + 0.04} ${height / 2 - 0.05} 0.003` }, root);
-    t.setAttribute('text', { value: font3d(title).slice(0, 40), color: '#ffffff', width: width * 0.9, wrapCount: 30, anchor: 'left' });
-    if (subtitle) {
-      const st = el('a-entity', { position: `${-width / 2 + 0.04} ${height / 2 - 0.1} 0.003` }, root);
-      st.setAttribute('text', { value: font3d(subtitle).slice(0, 60), color: '#aeb5bf', width: width * 0.9, wrapCount: 48, anchor: 'left' });
-    }
+    bg.setAttribute('vui', { kind: 'panel', w: width, h: height, label: title || '', sub: subtitle || '' });
     return root;
   }
   function openVrItemMenu(id) {
@@ -3608,6 +3747,7 @@
       ['Move, rotate or resize', () => { closeItemMenu(); openAdjust(id); }]
     ];
     if (d.kind === 'model') rows.push([d.cut ? 'Section cut (on)' : 'Section cut', () => { closeItemMenu(); openSection(id); }]);
+    if (d.booth) rows.push(['Reset position', () => { closeItemMenu(); resetToSlot(id); toast('Back in its booth spot.'); }]);
     rows.push([manage ? (d.kind === 'pdf' ? 'Remove PDF' : 'Remove model') : 'Remove (uploader only)',
       (() => {
         // two presses, since there is no confirmation box in VR
@@ -3616,8 +3756,8 @@
           if (!manage) return vrToast('Only the person who made it, the room creator or the admin can remove it.', 5000);
           if (!armed) {
             armed = true;
-            b.setAttribute('text', { value: 'Press again to remove', wrapCount: 26 });
-            setTimeout(() => { armed = false; if (b.parentNode) b.setAttribute('text', { value: d.kind === 'pdf' ? 'Remove PDF' : 'Remove model' }); }, 4000);
+            setBtnLabel(b, 'Press again to remove');
+            setTimeout(() => { armed = false; if (b.parentNode) setBtnLabel(b, d.kind === 'pdf' ? 'Remove PDF' : 'Remove model'); }, 4000);
             return;
           }
           closeItemMenu(); send({ type: 'item-delete', id });
@@ -3630,13 +3770,12 @@
     const W = 0.62, STEP = 0.09, HEAD = 0.2 + (pdf || anim ? STEP : 0);
     const H = HEAD + rows.length * STEP + 0.03;
     // off to the side and low, so it never covers the object or its page arrows
-    const root = vrPanelBase(W, H, itemTitle(d), describeItem(d), true);
+    const root = vrPanelBase(W, H, itemTitle(d), d.kind === 'model' ? 'Tip: point at it and squeeze the grip to grab it' : describeItem(d), true);
     vrPageText = null;
     if (pdf) {
       const y = H / 2 - 0.2 - STEP / 2 + 0.02;
       vrButton(root, '< Prev', -W / 2 + 0.11, y, 0.18, 0.075, () => turnPage(id, -1), { charSize: 0.026 });
-      vrPageText = el('a-entity', { position: `0 ${y} 0.006` }, root);
-      vrPageText.setAttribute('text', { value: '', align: 'center', color: '#ffffff', width: 0.3, wrapCount: 16 });
+      vrPageText = vrText(root, '', 0, y, { w: 0.24, size: 0.022, align: 'center', anchor: 'center', weight: 600 });
       vrButton(root, 'Next >', W / 2 - 0.11, y, 0.18, 0.075, () => turnPage(id, 1), { charSize: 0.026 });
       syncMenuPages(rec);
     }
@@ -3681,8 +3820,7 @@
     b('Horizontal', -0.12, 0.11, 0.18, 'a-y');
     b('Side to side', 0.07, 0.11, 0.18, 'a-x');
     b('Front to back', 0.26, 0.11, 0.18, 'a-z');
-    vrSectionText = el('a-entity', { position: `${-W / 2 + 0.04} 0.025 0.003` }, root);
-    vrSectionText.setAttribute('text', { value: '', color: '#ffffff', width: 0.7, wrapCount: 34, anchor: 'left' });
+    vrSectionText = vrText(root, '', -W / 2 + 0.04, 0.025, { w: 0.7, size: 0.022 });
     b('Lower / back', -0.22, -0.07, 0.26, 'c-');
     b('Higher / forward', 0.07, -0.07, 0.3, 'c+');
     b('Flip side', 0.29, -0.07, 0.14, 'flip');
@@ -3698,15 +3836,15 @@
     const w = o.w, H = 0.06;
     const track = el('a-entity', { class: 'clickable vr-slider' }, g);
     track.setAttribute('geometry', { primitive: 'plane', width: w + 0.06, height: H });
-    track.setAttribute('material', { color: '#262b33', shader: 'flat', opacity: 0, transparent: true });
+    track.setAttribute('material', { color: '#262b33', shader: 'flat', opacity: 0, transparent: true, depthWrite: false });
     const rail = el('a-entity', { position: '0 0 0.001' }, g);
     rail.setAttribute('geometry', { primitive: 'plane', width: w, height: 0.014 });
-    rail.setAttribute('material', { color: '#4a515c', shader: 'flat' });
+    rail.setAttribute('material', { color: '#d5d9e0', shader: 'flat' });
     const fill = el('a-entity', { position: '0 0 0.002' }, g);
     fill.setAttribute('material', { color: '#2f6fc4', shader: 'flat' });
     const knob = el('a-entity', { position: '0 0 0.004' }, g);
     knob.setAttribute('geometry', { primitive: 'circle', radius: 0.024, segments: 24 });
-    knob.setAttribute('material', { color: '#ffffff', shader: 'flat' });
+    knob.setAttribute('material', { color: '#2f6fc4', shader: 'flat' });
     [rail, fill, knob].forEach((e) => window.VSNLook && VSNLook.untoned(e));
     const api = { value: o.value, dragging: false, track };
     api.set = (v) => {
@@ -3732,8 +3870,8 @@
       if (v !== api.value) { api.set(v); o.onInput(api.value); }
     };
     api.fromRay = fromRay;
-    track.addEventListener('mouseenter', () => knob.setAttribute('material', 'color', '#9cc3ff'));
-    track.addEventListener('mouseleave', () => { if (!api.dragging) knob.setAttribute('material', 'color', '#ffffff'); });
+    track.addEventListener('mouseenter', () => knob.setAttribute('material', 'color', '#1f4f92'));
+    track.addEventListener('mouseleave', () => { if (!api.dragging) knob.setAttribute('material', 'color', '#2f6fc4'); });
     track.addEventListener('mousedown', (e) => {
       const cursorEl = e.detail && e.detail.cursorEl;
       if (!cursorEl || !cursorEl.components || !cursorEl.components.raycaster) return;
@@ -3742,7 +3880,7 @@
       api.dragging = true;
       const end = () => stopVrDrag();
       vrDrag = { api, cursorEl, end, timer: setInterval(() => fromRay(cursorEl), 33),
-        done: () => { api.dragging = false; knob.setAttribute('material', 'color', '#ffffff'); if (o.onCommit) o.onCommit(api.value); } };
+        done: () => { api.dragging = false; knob.setAttribute('material', 'color', '#2f6fc4'); if (o.onCommit) o.onCommit(api.value); } };
       ['triggerup', 'mouseup', 'selectend'].forEach((ev) => cursorEl.addEventListener(ev, end, { once: true }));
       fromRay(cursorEl);
     });
@@ -3762,27 +3900,27 @@
     const d = rec.data, model = d.kind === 'model';
     const W = 0.8, H = 0.74;
     const root = vrPanelBase(W, H, `Adjust ${itemTitle(d)}`, 'Hold the trigger on a bar and slide', true);
-    const text = (value, x, y, opts) => { const t = el('a-entity', { position: `${x} ${y} 0.004` }, root); t.setAttribute('text', Object.assign({ value, color: '#aeb5bf', width: 0.5, wrapCount: 22, anchor: 'left' }, opts || {})); return t; };
+    const text = (value, x, y, opts) => vrText(root, value, x, y, Object.assign({ w: 0.5, size: 0.024, color: UI.steel, weight: 600 }, opts || {}));
     const b = (label, x, y, w, act) => vrButton(root, label, x, y, w, 0.065, () => adjustAction(act), { charSize: 0.024 });
     const SW = W - 0.12;
     const r = SCALE_RANGE[d.kind] || SCALE_RANGE.model;
     // size (the slider moves on a log scale, like the one on screens)
     text('Size', -W / 2 + 0.04, 0.22);
-    const vrScale = (r2) => font3d(scaleText(r2).replace(/ · /g, '   '));
-    const sizeVal = text(vrScale(rec), -W / 2 + 0.15, 0.22, { color: '#ffffff', width: 0.62, wrapCount: 44 });
+    const vrScale = (r2) => scaleText(r2);
+    const sizeVal = text(vrScale(rec), -W / 2 + 0.15, 0.22, { color: UI.ink, w: 0.6, weight: 500 });
     const size = vrSlider(root, { x: 0, y: 0.16, w: SW, min: r[0], max: r[1], step: 0.005, value: Math.log10(d.s || 1),
       onInput: (v) => adjustPatch(id, { s: +(10 ** v).toPrecision(5) }), onCommit: () => flushAdjust() });
     if (model) { b('Real size 1:1', -0.14, 0.09, 0.24, 's1'); b('Fit the booth', 0.14, 0.09, 0.24, 'sfit'); }
     // rotation
     text('Turn', -W / 2 + 0.04, 0.01);
-    const rotVal = text(`${Math.round(d.ry || 0) % 360} deg`, -W / 2 + 0.15, 0.01, { color: '#ffffff', width: 0.62, wrapCount: 44 });
+    const rotVal = text(`${Math.round(d.ry || 0) % 360}°`, -W / 2 + 0.15, 0.01, { color: UI.ink, w: 0.6, weight: 500 });
     const rot = vrSlider(root, { x: 0, y: -0.05, w: SW, min: 0, max: 359, step: 1, value: Math.round(d.ry || 0) % 360,
       onInput: (v) => adjustPatch(id, { ry: v }), onCommit: () => flushAdjust() });
     // position: small steps, relative to where you look
     text('Move', -W / 2 + 0.04, -0.13);
     b('Left', -0.2, -0.13, 0.1, 'm-l'); b('Right', -0.09, -0.13, 0.1, 'm-r'); b('Away', 0.02, -0.13, 0.1, 'm-f'); b('Closer', 0.13, -0.13, 0.1, 'm-b');
     b('Up', 0.27, -0.13, 0.09, 'm-u'); b('Down', 0.27, -0.205, 0.09, 'm-d');
-    if (d.booth) b('Back to booth spot', -0.09, -0.205, 0.32, 'reset');
+    if (d.booth) b('Reset position', -0.09, -0.205, 0.32, 'reset');
     vrButton(root, 'Done', 0, -0.3, 0.3, 0.07, () => { stopVrDrag(); closeAdjust(); }, { color: '#2f6fc4', hover: '#4d8fe0', charSize: 0.03 });
     vrAdjust = { id, size, rot, sizeVal, rotVal, vrScale };
     refreshPointersSoon();
@@ -3794,9 +3932,132 @@
     const d = rec.data;
     if (!a.size.dragging) a.size.set(Math.log10(d.s || 1));
     if (!a.rot.dragging) a.rot.set(Math.round(d.ry || 0) % 360);
-    a.sizeVal.setAttribute('text', { value: a.vrScale(rec) });
-    a.rotVal.setAttribute('text', { value: `${Math.round(d.ry || 0) % 360} deg` });
+    setVrText(a.sizeVal, a.vrScale(rec));
+    setVrText(a.rotVal, `${Math.round(d.ry || 0) % 360}°`);
   }
+
+  // ---------------- grabbing models in VR ----------------
+  // Point the laser at a model and squeeze the grip to hold it. One hand: the model follows the
+  // controller and turns with it (it stays upright), and that hand's thumbstick pushes it away or
+  // pulls it closer (up / down) and spins it (left / right). Squeeze the other grip on the same
+  // model to use both hands: pull them apart or together to scale it, turn them to rotate it.
+  // Walking with a hand's thumbstick pauses while that hand holds something.
+  window.VSN_GRAB = { left: false, right: false };
+  const grabHands = { left: $('#leftHand'), right: $('#rightHand') };
+  const grabStick = { left: { x: 0, y: 0 }, right: { x: 0, y: 0 } };
+  let grabbing = null; // { id, hands: [side...], snap }
+  const Y_AXIS = new THREE.Vector3(0, 1, 0);
+  const handPos = (side) => grabHands[side].object3D.getWorldPosition(new THREE.Vector3());
+  const handYaw = (side) => new THREE.Euler().setFromQuaternion(grabHands[side].object3D.getWorldQuaternion(new THREE.Quaternion()), 'YXZ').y;
+  function pulse(side, strength, ms) {
+    try {
+      const tc = grabHands[side].components['tracked-controls'];
+      const gp = tc && tc.controller && tc.controller.gamepad;
+      const act = gp && gp.hapticActuators && gp.hapticActuators[0];
+      if (act && act.pulse) act.pulse(strength, ms);
+    } catch (e) { /* no haptics */ }
+  }
+  // The model the laser of this hand is pointing at (the first thing it hits must be the model).
+  // anyHit: for the second hand, the model may be anywhere along its laser (past a wall edge, say).
+  function modelUnderLaser(side, anyHit) {
+    const rc = grabHands[side].components.raycaster;
+    const hits = (rc && rc.intersections) || [];
+    for (const hit of anyHit ? hits.slice(0, 6) : hits.slice(0, 1)) {
+      for (const rec of items.values()) {
+        if (rec.data.kind === 'model' && rec.content && isInside(hit.object, rec.content.object3D)) return rec;
+      }
+    }
+    return null;
+  }
+  function grabSnapshot() {
+    const rec = items.get(grabbing.id);
+    if (!rec) return;
+    const d = rec.data;
+    const s = { p: new THREE.Vector3().fromArray(d.p), yaw: THREE.MathUtils.degToRad(d.ry || 0), sc: d.s || 1, push: 1, spin: 0 };
+    if (grabbing.hands.length === 1) {
+      const side = grabbing.hands[0];
+      s.h = handPos(side); s.hy = handYaw(side);
+    } else {
+      const a = handPos('left'), b = handPos('right');
+      s.mid = a.clone().add(b).multiplyScalar(0.5);
+      s.dist = Math.max(0.05, a.distanceTo(b));
+      s.ang = Math.atan2(b.x - a.x, b.z - a.z);
+    }
+    grabbing.snap = s;
+  }
+  function grabStart(side) {
+    if (!scene.is('vr-mode')) return;
+    if (grabbing) {
+      if (grabbing.hands.includes(side)) return;
+      const rec = modelUnderLaser(side, true);
+      if (!rec || rec.data.id !== grabbing.id) return; // the other hand must point at the same model
+      grabbing.hands.push(side);
+    } else {
+      const rec = modelUnderLaser(side);
+      if (!rec) return;
+      closeItemMenu(); closeVrPanel();
+      grabbing = { id: rec.data.id, hands: [side] };
+      selectItem(rec.data.id);
+    }
+    window.VSN_GRAB[side] = true;
+    grabStick[side].x = grabStick[side].y = 0;
+    const rm = $('#rig').components['rig-move'];
+    if (rm) { const ax = side === 'left' ? rm.axisL : rm.axisR; if (ax) { ax.x = 0; ax.y = 0; } }
+    pulse(side, 0.45, 35);
+    grabSnapshot();
+  }
+  function grabEnd(side) {
+    if (!grabbing || !grabbing.hands.includes(side)) return;
+    window.VSN_GRAB[side] = false;
+    grabbing.hands = grabbing.hands.filter((h) => h !== side);
+    pulse(side, 0.25, 20);
+    if (grabbing.hands.length) { grabSnapshot(); return; }
+    flushAdjust();
+    const id = grabbing.id;
+    grabbing = null;
+    if (adjustId !== id && menuItemId !== id) selectItem(null);
+  }
+  ['left', 'right'].forEach((side) => {
+    const h = grabHands[side];
+    h.addEventListener('gripdown', () => grabStart(side));
+    h.addEventListener('gripup', () => grabEnd(side));
+    h.addEventListener('thumbstickmoved', (e) => { grabStick[side].x = e.detail.x || 0; grabStick[side].y = e.detail.y || 0; });
+  });
+  scene.addEventListener('exit-vr', () => { if (grabbing) [...grabbing.hands].forEach(grabEnd); });
+  let grabSent = 0;
+  AFRAME.registerComponent('vsn-grab', {
+    tick(t, dt) {
+      if (!grabbing) return;
+      const rec = items.get(grabbing.id);
+      if (!rec) { grabbing = null; window.VSN_GRAB.left = window.VSN_GRAB.right = false; return; }
+      const s = grabbing.snap, sec = Math.min(0.1, (dt || 16) / 1000);
+      const r = SCALE_RANGE.model;
+      let p, yaw, sc = s.sc;
+      if (grabbing.hands.length === 1) {
+        const side = grabbing.hands[0], st = grabStick[side];
+        // thumbstick: up pushes away, down pulls closer; left / right spins
+        if (Math.abs(st.y) > 0.2) s.push = clamp(s.push * Math.exp(-st.y * 1.6 * sec), 0.05, 20);
+        if (Math.abs(st.x) > 0.2) s.spin -= st.x * 1.8 * sec;
+        const h = handPos(side), dy = handYaw(side) - s.hy;
+        const off = s.p.clone().sub(s.h).multiplyScalar(s.push).applyAxisAngle(Y_AXIS, dy);
+        p = h.add(off);
+        yaw = s.yaw + dy + s.spin;
+      } else {
+        const a = handPos('left'), b = handPos('right');
+        const mid = a.clone().add(b).multiplyScalar(0.5);
+        const ratio = Math.max(0.05, a.distanceTo(b)) / s.dist;
+        sc = clamp(s.sc * ratio, 10 ** r[0], 10 ** r[1]);
+        const k = sc / s.sc, da = Math.atan2(b.x - a.x, b.z - a.z) - s.ang;
+        p = mid.add(s.p.clone().sub(s.mid).multiplyScalar(k).applyAxisAngle(Y_AXIS, da));
+        yaw = s.yaw + da;
+      }
+      const deg = ((THREE.MathUtils.radToDeg(yaw) % 360) + 360) % 360;
+      const patch = { p: p.toArray().map((v) => +v.toFixed(3)), ry: +deg.toFixed(1), s: +sc.toPrecision(5) };
+      // show it every frame; adjustPatch sends at most every 90 ms
+      if (t - grabSent > 30) { grabSent = t; adjustPatch(grabbing.id, patch); }
+    }
+  });
+  scene.setAttribute('vsn-grab', '');
 
   function closeVrPanel() {
     if (vrPanel && vrPanel.parentNode) vrPanel.parentNode.removeChild(vrPanel);

@@ -106,12 +106,16 @@
       window.addEventListener('keyup', (e) => { this.keys[e.code] = false; });
       window.addEventListener('blur', () => { this.keys = {}; this.vertical = 0; });
 
-      const onStick = (axis) => (e) => { axis.x = e.detail.x || 0; axis.y = e.detail.y || 0; };
-      if (this.data.left) this.data.left.addEventListener('thumbstickmoved', onStick(this.axisL));
-      if (this.data.right) this.data.right.addEventListener('thumbstickmoved', onStick(this.axisR));
+      // a hand that is holding a model (see the app's grab code) uses its stick for that instead
+      const onStick = (axis, side) => (e) => {
+        if (window.VSN_GRAB && window.VSN_GRAB[side]) { axis.x = 0; axis.y = 0; return; }
+        axis.x = e.detail.x || 0; axis.y = e.detail.y || 0;
+      };
+      if (this.data.left) this.data.left.addEventListener('thumbstickmoved', onStick(this.axisL, 'left'));
+      if (this.data.right) this.data.right.addEventListener('thumbstickmoved', onStick(this.axisR, 'right'));
       // headset: click the left stick to toggle sprinting, click the right stick to jump
       if (this.data.left) this.data.left.addEventListener('thumbstickdown', () => this.setSprint(!this.sprintLock));
-      if (this.data.right) this.data.right.addEventListener('thumbstickdown', () => this.jump());
+      if (this.data.right) this.data.right.addEventListener('thumbstickdown', () => { if (!(window.VSN_GRAB && window.VSN_GRAB.right)) this.jump(); });
     },
 
     // Ask for a jump. It happens on the next frame you are standing on something.
