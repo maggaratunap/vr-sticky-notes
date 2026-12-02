@@ -2092,6 +2092,29 @@
     return tex && tex.userData.aspect || 1.294;
   }
 
+  // pdf.js draws a page in small steps, each started with window.requestAnimationFrame. Inside an
+  // immersive VR session the headset stops calling that (it only runs the session's own frames),
+  // so a page started in VR would never finish and stay white. While a page is being drawn, each
+  // step also gets a timer and runs on whichever comes first.
+  let pdfDrawing = 0;
+  const nativeRaf = window.requestAnimationFrame.bind(window);
+  const nativeCaf = window.cancelAnimationFrame.bind(window);
+  const rafBoth = new Map();
+  let rafId = 0;
+  window.requestAnimationFrame = (cb) => {
+    if (!pdfDrawing) return nativeRaf(cb);
+    const id = --rafId; // negative ids never clash with the browser's own
+    let done = false;
+    const run = (t) => { if (done) return; done = true; const r = rafBoth.get(id); rafBoth.delete(id); if (r) { nativeCaf(r.raf); clearTimeout(r.to); } cb(t === undefined ? performance.now() : t); };
+    rafBoth.set(id, { raf: nativeRaf(run), to: setTimeout(run, 20) });
+    return id;
+  };
+  window.cancelAnimationFrame = (id) => {
+    const r = rafBoth.get(id);
+    if (!r) return nativeCaf(id);
+    rafBoth.delete(id); nativeCaf(r.raf); clearTimeout(r.to);
+  };
+
   let pdfjsPromise = null;
   function loadPdfjs() {
     if (!pdfjsPromise) {
@@ -2158,13 +2181,16 @@
       canvas.width = Math.floor(vp.width); canvas.height = Math.floor(vp.height);
       const ctx = canvas.getContext('2d');
       ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+      pdfDrawing++;
       try {
         await page.render({ canvasContext: ctx, viewport: vp }).promise;
       } catch (e) {
+        pdfDrawing--;
         reportProblem('pdf-page', e);
         if (token === rec.renderToken) rec.pageLabel.setAttribute('text', { value: font3d(`Page ${pg}: could not draw (${(e && e.name) || 'error'})`) });
         return;
       }
+      pdfDrawing--;
       tex = new THREE.CanvasTexture(canvas);
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.anisotropy = 4;
@@ -3491,7 +3517,8 @@
   };
   AFRAME.registerComponent('vui', {
     schema: {
-      kind: { default: 'text' }, // text | button | panel
+      kind: { default: 'text' }, // text | button | panel | slider
+      value: { default: 0 }, // slider: 0..1
       w: { default: 0.3 }, h: { default: 0.07 },
       label: { default: '' }, sub: { default: '' },
       variant: { default: 'default' }, fill: { default: '' }, hover: { default: '' }, ink: { default: '' },
@@ -3508,9 +3535,9 @@
       this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), this.mat);
       this.hovered = false;
       this.el.setObject3D('mesh', this.mesh);
-      if (this.data.kind === 'button') {
+      if (this.data.kind === 'button' || this.data.kind === 'slider') {
         this.el.addEventListener('mouseenter', () => { this.hovered = true; this.draw(); });
-        this.el.addEventListener('mouseleave', () => { this.hovered = false; this.draw(); });
+        this.el.addEventListener('mouseleave', () => { this.hovered = false; if (!this.held) this.draw(); });
       }
       vuiLive.add(this);
     },
@@ -3569,6 +3596,16 @@
           const lh = size * 1.22 * PX, y0 = H / 2 - (lines.length - 1) * lh / 2;
           lines.forEach((l, i) => ctx.fillText(fitText(ctx, l, maxW), W / 2, y0 + i * lh));
         }
+      } else if (d.kind === 'slider') {
+        // a rail, the filled part up to the value, and a round knob, all in one picture so it is
+        // drawn exactly like the buttons
+        const m = 0.03 * PX, rw = W - m * 2, rh = 0.014 * PX, x = m + Math.max(0, Math.min(1, d.value)) * rw;
+        const accent = this.hovered || this.held ? '#1f4f92' : '#2f6fc4';
+        ctx.fillStyle = 'rgba(255,255,255,0.01)'; ctx.fillRect(0, 0, W, H); // whole bar is pointable
+        rrect(ctx, m, H / 2 - rh / 2, rw, rh, rh / 2); ctx.fillStyle = '#d5d9e0'; ctx.fill();
+        if (x - m > 1) { rrect(ctx, m, H / 2 - rh / 2, x - m, rh, rh / 2); ctx.fillStyle = accent; ctx.fill(); }
+        ctx.beginPath(); ctx.arc(x, H / 2, 0.024 * PX, 0, Math.PI * 2); ctx.fillStyle = accent; ctx.fill();
+        ctx.lineWidth = 4; ctx.strokeStyle = '#ffffff'; ctx.stroke();
       } else {
         if (d.bg) { rrect(ctx, 0, 0, W, H, 0.016 * PX); ctx.fillStyle = d.bg; ctx.fill(); }
         ctx.font = font(d.size, d.weight);
@@ -3835,25 +3872,12 @@
     const g = el('a-entity', { position: `${o.x} ${o.y} 0.004` }, parent);
     const w = o.w, H = 0.06;
     const track = el('a-entity', { class: 'clickable vr-slider' }, g);
-    track.setAttribute('geometry', { primitive: 'plane', width: w + 0.06, height: H });
-    track.setAttribute('material', { color: '#262b33', shader: 'flat', opacity: 0, transparent: true, depthWrite: false });
-    const rail = el('a-entity', { position: '0 0 0.001' }, g);
-    rail.setAttribute('geometry', { primitive: 'plane', width: w, height: 0.014 });
-    rail.setAttribute('material', { color: '#d5d9e0', shader: 'flat' });
-    const fill = el('a-entity', { position: '0 0 0.002' }, g);
-    fill.setAttribute('material', { color: '#2f6fc4', shader: 'flat' });
-    const knob = el('a-entity', { position: '0 0 0.004' }, g);
-    knob.setAttribute('geometry', { primitive: 'circle', radius: 0.024, segments: 24 });
-    knob.setAttribute('material', { color: '#2f6fc4', shader: 'flat' });
-    [rail, fill, knob].forEach((e) => window.VSNLook && VSNLook.untoned(e));
+    track.setAttribute('vui', { kind: 'slider', w: w + 0.06, h: H, value: 0 });
     const api = { value: o.value, dragging: false, track };
+    const look = (held) => { const c = track.components.vui; if (c) { c.held = held; c.draw(); } };
     api.set = (v) => {
       api.value = clamp(v, o.min, o.max);
-      const t = (api.value - o.min) / (o.max - o.min);
-      const fw = Math.max(0.001, t * w);
-      fill.setAttribute('geometry', { primitive: 'plane', width: fw, height: 0.014 });
-      fill.setAttribute('position', `${-w / 2 + fw / 2} 0 0.002`);
-      knob.setAttribute('position', `${-w / 2 + t * w} 0 0.004`);
+      track.setAttribute('vui', 'value', (api.value - o.min) / (o.max - o.min));
     };
     api.set(o.value);
     const plane = new THREE.Plane(), hit = new THREE.Vector3(), local = new THREE.Vector3();
@@ -3870,17 +3894,15 @@
       if (v !== api.value) { api.set(v); o.onInput(api.value); }
     };
     api.fromRay = fromRay;
-    track.addEventListener('mouseenter', () => knob.setAttribute('material', 'color', '#1f4f92'));
-    track.addEventListener('mouseleave', () => { if (!api.dragging) knob.setAttribute('material', 'color', '#2f6fc4'); });
     track.addEventListener('mousedown', (e) => {
       const cursorEl = e.detail && e.detail.cursorEl;
       if (!cursorEl || !cursorEl.components || !cursorEl.components.raycaster) return;
       e.stopPropagation();
       stopVrDrag();
-      api.dragging = true;
+      api.dragging = true; look(true);
       const end = () => stopVrDrag();
       vrDrag = { api, cursorEl, end, timer: setInterval(() => fromRay(cursorEl), 33),
-        done: () => { api.dragging = false; knob.setAttribute('material', 'color', '#2f6fc4'); if (o.onCommit) o.onCommit(api.value); } };
+        done: () => { api.dragging = false; look(false); if (o.onCommit) o.onCommit(api.value); } };
       ['triggerup', 'mouseup', 'selectend'].forEach((ev) => cursorEl.addEventListener(ev, end, { once: true }));
       fromRay(cursorEl);
     });
